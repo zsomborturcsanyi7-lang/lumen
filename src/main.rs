@@ -186,12 +186,19 @@ fn main() {
     wv.dark_ui = settings.dark_mode;
     wv.set_google_email_hint(&settings.google_account);
     wv.set_shield_disabled_hosts(&settings.shield_allowlist);
+    wv.set_gpu_sandbox_oop(settings.gpu_sandbox_oop);
     if std::env::var("LUMEN_WV2_PRESET").is_err()
         || settings.sleep_secs != 10
         || settings.discard_secs != 60
     {
         wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
     }
+    let sys_mem = memopt::system_memory_info();
+    let soft_limit_mb = ((sys_mem.total_phys_mb * 0.45) as u64).clamp(512, 4096);
+    let _ = memopt::start_job_mem_guard(soft_limit_mb, move |_bytes| {
+        app::state::JOB_LIMIT_HIT.store(true, std::sync::atomic::Ordering::Release);
+        net::notify_ui();
+    });
     let boot_url = if !restored_session.is_empty() {
         &restored_session[0].0
     } else {
@@ -350,7 +357,12 @@ fn main() {
             deferred_warmup: None,
             pending_extra_tabs,
             favicons: HashMap::new(),
+            favicons_order: std::collections::VecDeque::new(),
             fav_pending: HashSet::new(),
+            private_mode: std::env::var("LUMEN_PRIVATE").is_ok()
+                || std::env::args().any(|a| a == "--private" || a == "--incognito"),
+            fullscreen_origin: None,
+            sec_prompt: None,
             size: (init_w, init_h),
             navs: 0,
             blocked: 0,
@@ -506,10 +518,10 @@ fn main() {
             UpdateWindow(hwnd);
         }
         if state.tabs.iter().all(|t| t.engine == EngineMode::Lite) && !state.wv.is_booted() {
-            let (_, ws, priv_u) = memopt::trim_startup_working_set();
+            let (ws, priv_u, procs) = memopt::tree_memory_mb();
             state.ram_ws_mb = ws;
             state.ram_priv_mb = priv_u;
-            state.ram_procs = 1;
+            state.ram_procs = procs;
         }
         if !pro_boot {
             state.spawn_deferred_warmup();

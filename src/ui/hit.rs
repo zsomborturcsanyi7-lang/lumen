@@ -2,7 +2,7 @@
 
 use crate::app::state::{State, Tab};
 use crate::extstore;
-use crate::net;
+use crate::security;
 use crate::store;
 
 use super::icons::Icon;
@@ -36,7 +36,32 @@ pub enum HoverTarget {
     NewTabSearch,
     OnboardItem(usize),
     TicketItem(usize),
+    PromptBtn(usize),
     Scrollbar,
+}
+
+/// Shared geometry for the floating security prompt bar (`[0]` = safe deny/dismiss, `[1]` = allow/secondary).
+pub fn prompt_btn_rects(w: i32, top: i32, dpi: i32) -> [(i32, i32, i32, i32); 2] {
+    let bw = sc(560, dpi).min((w - sc(32, dpi)).max(sc(300, dpi)));
+    let bx = (w - bw) / 2;
+    let by = top + sc(8, dpi);
+    let bh = sc(44, dpi);
+    let btn_h = sc(28, dpi);
+    let btn_y = by + (bh - btn_h) / 2;
+    let deny_r = (bx + bw - sc(100, dpi), btn_y, bx + bw - sc(12, dpi), btn_y + btn_h);
+    let allow_r = (deny_r.0 - sc(96, dpi), btn_y, deny_r.0 - sc(8, dpi), btn_y + btn_h);
+    [deny_r, allow_r]
+}
+
+fn safe_link_for_tab(raw: &str, tab_url: &str, final_url: &str, is_new_tab: bool) -> Option<String> {
+    let allow_internal = tab_url.starts_with("lumen://") || is_new_tab;
+    if allow_internal && (raw.starts_with("action:") || raw.starts_with("lumen://") || raw == "about:blank") {
+        return Some(raw.to_string());
+    }
+    if raw.starts_with("action:") || raw.starts_with("lumen:") {
+        return None;
+    }
+    security::safe_href(raw, final_url)
 }
 
 #[derive(Clone, Debug)]
@@ -193,6 +218,7 @@ pub fn palette_items(s: &State) -> Vec<PaletteEntry> {
     let mut pool: Vec<PaletteEntry> = Vec::with_capacity(42);
 
     pool.push(PaletteEntry { icon: Icon::Plus, label: "New Tab".into(), hint: "Ctrl+T", action: "cmd:newtab".into() });
+    pool.push(PaletteEntry { icon: Icon::ShieldCheck, label: "New Private Tab".into(), hint: "Ctrl+Shift+N", action: "action:new_private_tab".into() });
     pool.push(PaletteEntry { icon: Icon::Reload, label: "Reload Page".into(), hint: "F5", action: "cmd:reload".into() });
     pool.push(PaletteEntry { icon: Icon::Reload, label: "Hard Reload".into(), hint: "Ctrl+Shift+R", action: "cmd:hard_reload".into() });
     pool.push(PaletteEntry {
@@ -234,6 +260,18 @@ pub fn palette_items(s: &State) -> Vec<PaletteEntry> {
     pool.push(PaletteEntry { icon: Icon::Bug, label: "Report Bug / Feedback".into(), hint: "lumen://ticket", action: "lumen://ticket".into() });
     pool.push(PaletteEntry { icon: Icon::Compress, label: "Trim Memory Now".into(), hint: "RAM", action: "action:trim_mem".into() });
     pool.push(PaletteEntry { icon: Icon::Bolt, label: "Switch Engine (Pro / Lite)".into(), hint: "Tab", action: "action:toggle_engine".into() });
+    pool.push(PaletteEntry { icon: Icon::Bolt, label: "Switch Active Tab to Lite (~15 MB)".into(), hint: "RAM", action: "action:switch_to_lite".into() });
+    pool.push(PaletteEntry {
+        icon: Icon::Shield,
+        label: if s.settings.gpu_sandbox_oop {
+            "Switch GPU Mode: Ultra-Light (In-Proc GPU)"
+        } else {
+            "Switch GPU Mode: Hardened Sandbox (OOP GPU)"
+        }
+        .into(),
+        hint: "Restart",
+        action: "action:toggle_gpu_sandbox".into(),
+    });
     pool.push(PaletteEntry {
         icon: if s.theme.dark { Icon::Sun } else { Icon::Moon },
         label: if s.theme.dark { "Switch to Frosted Light Theme" } else { "Switch to Dark Obsidian Theme" }.into(),
@@ -380,6 +418,18 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
     let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
     let top = s.top_h();
+
+    if let Some(ref prompt) = s.sec_prompt {
+        let btns = prompt_btn_rects(w, top, dpi);
+        if x >= btns[0].0 && x < btns[0].2 && y >= btns[0].1 && y < btns[0].3 {
+            return HoverTarget::PromptBtn(0);
+        }
+        if !prompt.allow_label.is_empty()
+            && x >= btns[1].0 && x < btns[1].2 && y >= btns[1].1 && y < btns[1].3
+        {
+            return HoverTarget::PromptBtn(1);
+        }
+    }
 
     if s.palette_open {
         let rows = palette_items(s).len();
@@ -654,7 +704,9 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
     for ib in &t.image_boxes {
         if let Some(link) = &ib.link {
             if x >= ib.x && x < ib.x + ib.w && py >= ib.y && py < ib.y + ib.h {
-                return HoverTarget::Link(net::resolve(&t.final_url, link));
+                if let Some(resolved) = safe_link_for_tab(link, &t.url, &t.final_url, t.is_new_tab()) {
+                    return HoverTarget::Link(resolved);
+                }
             }
         }
     }
@@ -663,7 +715,9 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
             for (cx, cw, _, link, _) in &tr.cells {
                 if let Some(l) = link {
                     if x >= *cx && x < cx + cw {
-                        return HoverTarget::Link(net::resolve(&t.final_url, l));
+                        if let Some(resolved) = safe_link_for_tab(l, &t.url, &t.final_url, t.is_new_tab()) {
+                            return HoverTarget::Link(resolved);
+                        }
                     }
                 }
             }
@@ -674,12 +728,9 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
             for run in &line.runs {
                 if let Some(l) = &run.link {
                     if x >= run.x && x <= run.x + run.w + 4 {
-                        let resolved = if l.starts_with("action:") || l.starts_with("lumen://") {
-                            l.clone()
-                        } else {
-                            net::resolve(&t.final_url, l)
-                        };
-                        return HoverTarget::Link(resolved);
+                        if let Some(resolved) = safe_link_for_tab(l, &t.url, &t.final_url, t.is_new_tab()) {
+                            return HoverTarget::Link(resolved);
+                        }
                     }
                 }
             }
@@ -719,6 +770,26 @@ mod tests {
         assert!(s1.unwrap_or(0) > s2.unwrap_or(-1));
         assert!(fuzzy_match_score("New Tab", "Ctrl+T", "nt").is_some());
         assert!(fuzzy_match_score("New Tab", "Ctrl+T", "zzz").is_none());
+    }
+
+    #[test]
+    fn external_pages_cannot_emit_internal_action_links() {
+        assert_eq!(
+            safe_link_for_tab("action:clear_all_site_data", "https://evil.example/", "https://evil.example/", false),
+            None
+        );
+        assert_eq!(
+            safe_link_for_tab("lumen://settings", "https://evil.example/", "https://evil.example/", false),
+            None
+        );
+        assert_eq!(
+            safe_link_for_tab("action:toggle_adblock", "lumen://settings", "lumen://settings", false).as_deref(),
+            Some("action:toggle_adblock")
+        );
+        assert_eq!(
+            safe_link_for_tab("/about", "https://example.com/", "https://example.com/", false).as_deref(),
+            Some("https://example.com/about")
+        );
     }
 
     #[test]

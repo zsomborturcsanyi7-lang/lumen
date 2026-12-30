@@ -170,7 +170,7 @@ impl ImgCache {
     }
 
     fn put(&mut self, url: String, bytes: Vec<u8>) {
-        if bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
+        if url.len() > 2048 || bytes.is_empty() || bytes.len() > MAX_SINGLE_IMAGE_BYTES {
             return;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.url == url) {

@@ -280,7 +280,16 @@ pub unsafe extern "system" fn wnd_proc(
                 let y = ((lparam >> 16) as i16) as i32;
                 match hit_test(s, x, y) {
                     HoverTarget::Tab(i) | HoverTarget::TabClose(i) => close_tab(s, i),
-                    HoverTarget::Link(u) => new_tab_with_url(s, &u, false),
+                    HoverTarget::Link(u) => {
+                        let from_internal = s.tabs[s.active].url.starts_with("lumen://")
+                            || s.tabs[s.active].is_new_tab();
+                        let low = u.trim_start().to_ascii_lowercase();
+                        if from_internal
+                            || !(low.starts_with("action:") || low.starts_with("lumen:"))
+                        {
+                            new_tab_with_url(s, &u, false);
+                        }
+                    }
                     HoverTarget::Bookmark(i) => {
                         if let Some(b) = s.bookmarks.get(i).cloned() {
                             new_tab_with_url(s, &b.url, false);
@@ -368,6 +377,14 @@ pub unsafe extern "system" fn wnd_proc(
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             let s = unsafe { &mut *p };
+            if s.is_minimized {
+                unsafe {
+                    let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
+                    let _ = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
+                    windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                }
+                return 0;
+            }
             // Advance animations on paint if >= 10ms elapsed so rapid input never starves 60 FPS motion
             if s.anim.last_frame.elapsed().as_millis() >= 10
                 && (s.anim.high_fps
@@ -471,6 +488,7 @@ fn on_setcursor(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             | HoverTarget::ExtItem(_)
             | HoverTarget::ShieldItem(_)
             | HoverTarget::PaletteItem(_)
+            | HoverTarget::PromptBtn(_)
             | HoverTarget::ContextItem(_)
             | HoverTarget::OmniItem(_)
             | HoverTarget::SpeedDial(_)
@@ -1437,7 +1455,7 @@ fn on_context_click(s: &mut State, hwnd: HWND, cm: ContextMenu, idx: usize) {
                 s.wv.reload(tid);
             } else {
                 let u = s.tabs[s.active].url.clone();
-                navigate_full(s, &u, false, false, None, None);
+                navigate_full(s, &u, false, false, None, None, true);
             }
         }
         "engine" => toggle_active_engine(s),
@@ -1460,7 +1478,24 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let top = s.top_h();
     let mut clicked = false;
 
-    if s.palette_open {
+    if s.sec_prompt.is_some() {
+        let hit = hit_test(s, x, y);
+        if matches!(hit, HoverTarget::PromptBtn(0) | HoverTarget::PromptBtn(1)) {
+            if let Some(p) = s.sec_prompt.take() {
+                let act = if hit == HoverTarget::PromptBtn(0) {
+                    p.deny_action
+                } else {
+                    p.allow_action
+                };
+                if !act.is_empty() {
+                    navigate(s, &act, true);
+                }
+            }
+            clicked = true;
+        }
+    }
+
+    if !clicked && s.palette_open {
         let hit = hit_test(s, x, y);
         if let HoverTarget::PaletteItem(i) = hit {
             let entries = palette_items(s);
@@ -1718,7 +1753,7 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 s.wv.reload(tid);
             } else {
                 let u = s.tabs[s.active].url.clone();
-                navigate_full(s, &u, false, false, None, None);
+                navigate_full(s, &u, false, false, None, None, true);
             }
             clicked = true;
         } else if x >= icons[3] && x < icons[3] + bw_nav && y >= cy + sc(8, dpi) {
@@ -1984,7 +2019,13 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
                 }
             }
             if let Some(url) = chosen {
-                navigate(s, &url, true);
+                let from_internal = s.tabs[s.active].url.starts_with("lumen://")
+                    || s.tabs[s.active].is_new_tab();
+                if from_internal {
+                    navigate(s, &url, true);
+                } else {
+                    super::nav::navigate_from_web(s, &url, true);
+                }
                 clicked = true;
             }
         }
@@ -2012,7 +2053,13 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
 
             if !clicked {
                 if let HoverTarget::Link(u) = hit_test(s, x, y) {
-                    navigate(s, &u, true);
+                    let from_internal = s.tabs[s.active].url.starts_with("lumen://")
+                        || s.tabs[s.active].is_new_tab();
+                    if from_internal {
+                        navigate(s, &u, true);
+                    } else {
+                        super::nav::navigate_from_web(s, &u, true);
+                    }
                     clicked = true;
                 }
             }
@@ -2088,7 +2135,7 @@ fn drain_async_channels(s: &mut State, hwnd: HWND) -> bool {
         s.fav_pending.remove(&fm.host);
         let sz = sc(20, s.dpi).clamp(16, 32);
         if let Some(dec) = image::decode_to_bitmap(&fm.bytes, sz, sz, bg_argb) {
-            s.favicons.insert(fm.host, dec);
+            s.insert_favicon_lru(fm.host, dec);
             need_repaint = true;
         }
     }
@@ -2124,9 +2171,11 @@ fn drain_async_channels(s: &mut State, hwnd: HWND) -> bool {
 
     while let Ok(()) = s.warmup_done_rx.try_recv() {
         if s.tabs.iter().all(|t| t.engine == EngineMode::Lite) && !s.wv.is_booted() {
-            let (_, ws, priv_u) = memopt::trim_startup_working_set();
+            // Refresh honest post-warmup metrics without forcing aggressive WS trim on interactive Lite UI.
+            let (ws, priv_u, procs) = memopt::tree_memory_mb();
             s.ram_ws_mb = ws;
             s.ram_priv_mb = priv_u;
+            s.ram_procs = procs;
             need_repaint = true;
         }
     }
@@ -2202,6 +2251,22 @@ fn on_timer(s: &mut State, hwnd: HWND) {
                 }
             }
         }
+    }
+
+    if super::state::JOB_LIMIT_HIT.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        s.wv.suspend_background_tabs(true);
+        for did in s.wv.discard_idle_tabs() {
+            if let Some(idx) = s.tab_idx_by_id(did) {
+                if !s.tabs[idx].pinned {
+                    s.tabs[idx].discarded = true;
+                }
+            }
+        }
+        let roles = s.wv.pro_process_pids();
+        let has_ka = s.tabs.iter().any(|t| t.keep_awake || t.pinned);
+        let _ = memopt::compress_on_pressure(has_ka, roles.as_deref());
+        push_toast(s, "Memory guardrail: idle tabs hibernated", false);
+        need_repaint = true;
     }
 
     if s.wv.is_booted() {
@@ -2360,9 +2425,12 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                 if idx == s.active && !s.url_focus {
                     s.caret_pos = url.len();
                 }
-                s.record_history(&url);
+                s.record_history_for_tab(idx, &url);
                 s.sync_tab_security(idx);
-                if (url.contains("myaccount.google.com") || url.contains("mail.google.com/mail"))
+                if !s.private_mode
+                    && !s.tabs[idx].private
+                    && (url.contains("myaccount.google.com")
+                        || url.contains("mail.google.com/mail"))
                     && s.settings.google_account.is_empty()
                 {
                     s.settings.google_account = "Google Account".into();
@@ -2420,7 +2488,172 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                 }
             }
         }
-        WvEvent::NewTab(u) => new_tab_with_url(s, &u, true),
+        WvEvent::ExternalUri {
+            tab_id,
+            uri,
+            origin,
+            user_initiated: _,
+        } => {
+            s.blocked += 1;
+            let scheme = uri.split(':').next().unwrap_or("external");
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("BLOCKED: external scheme {scheme}: from {origin}");
+            }
+            s.sec_prompt = Some(crate::ui::popups::SecPrompt {
+                kind: "external_uri",
+                title: format!("Blocked external app link ({scheme}:)"),
+                detail: format!("{origin} tried to open {uri}"),
+                allow_label: "Dismiss",
+                deny_label: "Keep Blocked",
+                allow_action: "action:dismiss_prompt".into(),
+                deny_action: "action:dismiss_prompt".into(),
+                is_danger: true,
+            });
+            s.sync_webview();
+            push_toast(s, format!("Blocked external link ({scheme}:)"), true);
+        }
+        WvEvent::TlsError {
+            tab_id,
+            uri,
+            status,
+        } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                let t = &mut s.tabs[idx];
+                t.loading = false;
+                t.security_warning = Some(format!("Invalid TLS certificate (code {status}): {uri}"));
+                t.status = format!("BLOCKED: unsafe TLS certificate ({status})");
+            }
+            s.sec_prompt = Some(crate::ui::popups::SecPrompt {
+                kind: "tls_error",
+                title: "Connection is not private (TLS blocked)".into(),
+                detail: format!("Certificate verification failed ({status}) for {uri}"),
+                allow_label: "Home",
+                deny_label: "Go Back",
+                allow_action: "action:warning_home".into(),
+                deny_action: "action:warning_back".into(),
+                is_danger: true,
+            });
+            s.sync_webview();
+            push_toast(s, "Blocked invalid TLS certificate", true);
+        }
+        WvEvent::PermissionBlocked {
+            tab_id,
+            origin,
+            kind,
+        } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("Blocked {kind} permission on {origin}");
+            }
+            push_toast(s, format!("Blocked {kind} request ({origin})"), false);
+        }
+        WvEvent::DownloadBlocked {
+            tab_id,
+            uri: _,
+            filename,
+            reason,
+        } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("BLOCKED download {filename}: {reason}");
+            }
+            s.sec_prompt = Some(crate::ui::popups::SecPrompt {
+                kind: "download",
+                title: format!("Blocked risky download: {filename}"),
+                detail: reason,
+                allow_label: "Downloads",
+                deny_label: "Keep Blocked",
+                allow_action: "action:open_downloads".into(),
+                deny_action: "action:dismiss_prompt".into(),
+                is_danger: true,
+            });
+            s.sync_webview();
+            push_toast(s, format!("Blocked download: {filename}"), true);
+        }
+        WvEvent::FullscreenChanged {
+            tab_id,
+            origin,
+            active,
+        } => {
+            if s.tab_idx_by_id(tab_id) == Some(s.active) {
+                s.fullscreen_origin = if active { Some(origin) } else { None };
+            }
+        }
+        WvEvent::ScriptDialogBlocked {
+            tab_id,
+            uri,
+            message: _,
+        } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("Blocked dialog loop on {uri}");
+            }
+            push_toast(s, "Blocked repeated script dialog", true);
+        }
+        WvEvent::BasicAuthBlocked { tab_id, uri } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("Blocked HTTP auth prompt on {uri}");
+            }
+            push_toast(s, "Blocked HTTP auth prompt", true);
+        }
+        WvEvent::ScreenCaptureBlocked { tab_id, origin } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("Blocked screen capture on {origin}");
+            }
+            push_toast(s, format!("Blocked screen capture ({origin})"), true);
+        }
+        WvEvent::PopupBlocked {
+            tab_id,
+            uri: _,
+            reason,
+        } => {
+            s.blocked += 1;
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].status = format!("Blocked popup: {reason}");
+            }
+            push_toast(s, format!("Blocked popup ({reason})"), false);
+        }
+        WvEvent::NewTabFrom { url, private } => {
+            if private || s.private_mode {
+                super::nav::new_private_tab_with_url(s, &url, true);
+            } else {
+                new_tab_with_url(s, &url, true);
+            }
+        }
+        WvEvent::ThreatBlocked { tab_id, uri } => {
+            s.blocked += 1;
+            s.homograph_blocked += 1;
+            let host = host_of(&uri);
+            let doc = crate::internal::build_internal("warning", &s.settings, &s.internal_stats());
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                let t = &mut s.tabs[idx];
+                t.engine = EngineMode::Lite;
+                t.loading = false;
+                t.url = uri.clone();
+                t.final_url = "lumen://warning".into();
+                t.title = "Security Warning".into();
+                t.status = format!("BLOCKED: flagged threat domain ({host})");
+                t.security_warning = Some(format!(
+                    "Blocked known phishing/malware host: {host}"
+                ));
+                t.doc = doc;
+                t.layout_done = false;
+                if idx == s.active {
+                    s.sync_webview();
+                }
+            }
+            push_toast(s, format!("Blocked dangerous site: {host}"), true);
+        }
+        WvEvent::NewTab(u) => {
+            if s.private_mode || s.tabs.get(s.active).is_some_and(|t| t.private) {
+                super::nav::new_private_tab_with_url(s, &u, true);
+            } else {
+                new_tab_with_url(s, &u, true);
+            }
+        }
         WvEvent::AudioChanged { tab_id, playing } => {
             s.wv.on_audio_changed(tab_id, playing);
             if let Some(idx) = s.tab_idx_by_id(tab_id) {
@@ -2446,6 +2679,11 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
             refresh_internal_if_needed(s);
         }
         WvEvent::ExtensionError(e) => {
+            if e.starts_with("BLOCKED") {
+                s.blocked += 1;
+                s.tabs[s.active].security_warning = Some(e.clone());
+                push_toast(s, e.clone(), true);
+            }
             s.tabs[s.active].status = e;
         }
         WvEvent::ExtUiControllerReady { result, url, title } => {
@@ -2462,7 +2700,7 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                 s.wv.reload(aid);
             } else {
                 let u = s.tabs[s.active].url.clone();
-                navigate_full(s, &u, false, false, None, None);
+                navigate_full(s, &u, false, false, None, None, true);
             }
         }
         WvEvent::InstallStoreUrl(u) => {
@@ -2483,15 +2721,18 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
             let _ = handle_shortcut(s, hwnd, vk, ctrl, shift, alt);
         }
         WvEvent::ProcessFailed { tab_id, out_of_memory, browser_exited } => {
-            let _ = out_of_memory;
-            s.wv.suspend_background_tabs(true);
-            for did in s.wv.discard_idle_tabs() {
-                if let Some(idx) = s.tab_idx_by_id(did) {
-                    s.tabs[idx].discarded = true;
+            if out_of_memory || browser_exited {
+                s.wv.suspend_background_tabs(true);
+                for did in s.wv.discard_idle_tabs() {
+                    if let Some(idx) = s.tab_idx_by_id(did) {
+                        if !s.tabs[idx].pinned {
+                            s.tabs[idx].discarded = true;
+                        }
+                    }
                 }
+                crate::cache::clear_all();
+                let _ = memopt::adaptive_compress_tree(true);
             }
-            crate::cache::clear_all();
-            let _ = memopt::adaptive_compress_tree(true);
 
             let action = s.oom_guard.record_crash(Instant::now());
             if browser_exited {
@@ -2513,13 +2754,28 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                             "Memory guard active: page reloaded automatically (adaptive mode)"
                                 .into();
                         if browser_exited {
+                            let crashed_u = s.tabs[idx].url.clone();
+                            let doc = crate::internal::build_internal(
+                                "warning",
+                                &s.settings,
+                                &s.internal_stats(),
+                            );
+                            let t = &mut s.tabs[idx];
+                            t.engine = EngineMode::Lite;
+                            t.discarded = false;
+                            t.loading = false;
+                            t.final_url = "lumen://warning".into();
+                            t.title = "Tab Recovered Safely".into();
+                            t.status =
+                                "Pro engine exited — opened safe recovery page (not auto-reloaded)"
+                                    .into();
+                            t.security_warning = Some(format!(
+                                "Browser engine crashed while viewing {crashed_u}. Auto-reload paused to avoid crash loops."
+                            ));
+                            t.doc = doc;
+                            t.layout_done = false;
                             if idx == s.active {
-                                let u = s.tabs[idx].url.clone();
-                                let b = s.wv_bounds();
-                                s.tabs[idx].discarded = false;
-                                s.tabs[idx].loading = true;
-                                s.tabs[idx].load_started = Instant::now();
-                                s.wv.open_or_navigate(tab_id, &u, b);
+                                s.sync_webview();
                             }
                         } else {
                             s.wv.reload(tab_id);

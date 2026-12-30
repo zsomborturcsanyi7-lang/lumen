@@ -1,11 +1,14 @@
 //! Extension synchronization with the WebView2 profile via `wv2_staged`.
-//! Skips staging threads and `GetBrowserExtensions` IPC completely when no
-//! extensions are configured, keeping cold Pro startup fast and lean.
+//! - Never falls back to unstaged original directories if staging fails.
+//! - Matches extensions strictly by persisted `ext_id` (mapped from path hash),
+//!   never by spoofable localized display names.
+//! - Skips staging threads and `GetBrowserExtensions` IPC completely when no
+//!   extensions are configured, keeping cold Pro startup fast and lean.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2_13, ICoreWebView2BrowserExtension, ICoreWebView2Profile7,
@@ -19,16 +22,65 @@ use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use super::{WebViewManager, WvEvent};
 use crate::extbridge;
-use crate::extstore;
-use crate::json::{Json, app_dir, parse_json};
+use crate::json::{app_dir, write_atomic};
 use crate::store;
+
+static STAGE_ERRS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn stage_errs() -> &'static Mutex<Vec<String>> {
+    STAGE_ERRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn id_map_path() -> PathBuf {
+    extbridge::staged_root().join("ext_ids.txt")
+}
+
+fn load_persisted_id_map() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let p = id_map_path();
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return map;
+    };
+    if meta.len() > 256 * 1024 {
+        return map;
+    }
+    let Ok(raw) = std::fs::read_to_string(&p) else {
+        return map;
+    };
+    for line in raw.lines() {
+        if let Some((hash, id)) = line.split_once('\t') {
+            let h = hash.trim();
+            let eid = id.trim();
+            if h.len() == 16 && !eid.is_empty() && eid.len() <= 128 {
+                map.insert(h.to_string(), eid.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn persist_ext_id(orig_dir: &str, ext_id: &str) {
+    if ext_id.is_empty() || ext_id.len() > 128 || ext_id.contains(['\t', '\r', '\n']) {
+        return;
+    }
+    let hash = extbridge::path_hash_hex(orig_dir);
+    let mut map = load_persisted_id_map();
+    if map.get(&hash).map(|s| s.as_str()) == Some(ext_id) {
+        return;
+    }
+    map.insert(hash, ext_id.to_string());
+    let mut lines: Vec<String> = map.iter().map(|(h, id)| format!("{h}\t{id}")).collect();
+    lines.sort();
+    let _ = write_atomic(&id_map_path(), lines.join("\n").as_bytes());
+}
 
 impl WebViewManager {
     pub fn record_loaded_extension(&mut self, name: &str, id: &str, dir: &str) {
         if !id.is_empty() {
             let norm_dir = dir.trim().to_ascii_lowercase();
             if !norm_dir.is_empty() {
-                self.ext_dir_ids.insert(norm_dir, id.to_string());
+                self.ext_dir_ids.insert(norm_dir.clone(), id.to_string());
+                persist_ext_id(&norm_dir, id);
             }
             if !self.loaded_extensions.iter().any(|(_, eid)| eid == id) {
                 self.loaded_extensions
@@ -65,71 +117,20 @@ impl WebViewManager {
         dirs
     }
 
-    /// Returns `(original_dir, staged_dir)` pairs — the staged copy includes
-    /// `/lumen_ext_bridge.js` and omits `_metadata`.
-    fn stage_extension_pairs(dirs: Vec<String>) -> Vec<(String, String)> {
-        dirs.into_iter()
-            .map(|orig| {
-                let staged = extbridge::stage_extension(Path::new(&orig))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| orig.clone());
-                (orig, staged)
-            })
-            .collect()
-    }
-
-    fn extension_name_variants(dir: &str) -> Vec<String> {
-        let p = Path::new(dir);
-        let mut out: Vec<String> = Vec::new();
-        let push_norm = |s: &str, v: &mut Vec<String>| {
-            let n = s.trim().to_lowercase();
-            if !n.is_empty() && !v.contains(&n) {
-                v.push(n);
-            }
-        };
-        let resolved = extstore::read_manifest_name(p, "");
-        push_norm(&resolved, &mut out);
-        if let Ok(raw) = std::fs::read_to_string(p.join("manifest.json")) {
-            if let Ok(j) = parse_json(&raw) {
-                if let Some(raw_name) = j.get("name").and_then(Json::as_str) {
-                    push_norm(raw_name, &mut out);
-                    if let Some(inner) = raw_name
-                        .strip_prefix("__MSG_")
-                        .and_then(|s| s.strip_suffix("__"))
-                    {
-                        for lang in ["en", "en_US", "en_GB"] {
-                            let mp = p.join("_locales").join(lang).join("messages.json");
-                            if let Ok(mraw) = std::fs::read_to_string(&mp) {
-                                if let Ok(mj) = parse_json(&mraw) {
-                                    if let Some(msg) = mj
-                                        .get(inner)
-                                        .and_then(|v| v.get("message"))
-                                        .and_then(Json::as_str)
-                                    {
-                                        push_norm(msg, &mut out);
-                                    }
-                                    if let Some(entries) = mj.as_obj() {
-                                        for (k, v) in entries {
-                                            if k.eq_ignore_ascii_case(inner) {
-                                                if let Some(msg) =
-                                                    v.get("message").and_then(Json::as_str)
-                                                {
-                                                    push_norm(msg, &mut out);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+    /// Stages extensions into `wv2_staged`. Extensions that fail staging are rejected
+    /// rather than falling back to the unstaged original directory.
+    fn stage_extension_pairs(dirs: Vec<String>) -> (Vec<(String, String)>, Vec<String>) {
+        let mut pairs = Vec::with_capacity(dirs.len());
+        let mut errs = Vec::new();
+        for orig in dirs {
+            match extbridge::stage_extension(Path::new(&orig)) {
+                Ok(staged) => pairs.push((orig, staged.to_string_lossy().into_owned())),
+                Err(e) => {
+                    errs.push(format!("Extension staging blocked ({orig}): {e}"));
                 }
             }
         }
-        if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-            push_norm(fname, &mut out);
-        }
-        out
+        (pairs, errs)
     }
 
     fn navigate_now(wv: &ICoreWebView2, url: &str) {
@@ -170,6 +171,9 @@ impl WebViewManager {
                         } else {
                             String::new()
                         };
+                        if !id.is_empty() {
+                            persist_ext_id(&orig_dir, &id);
+                        }
                         let _ = tx_cb.send(WvEvent::ExtensionLoaded {
                             name,
                             id,
@@ -225,9 +229,16 @@ impl WebViewManager {
                 return;
             };
 
-            let desired_variants: Vec<Vec<String>> = desired_pairs
+            let persisted_ids = load_persisted_id_map();
+            let desired_ids: Vec<Option<String>> = desired_pairs
                 .iter()
-                .map(|(orig, _)| Self::extension_name_variants(orig))
+                .map(|(orig, _)| {
+                    let norm = orig.trim().to_ascii_lowercase();
+                    self.ext_dir_ids
+                        .get(&norm)
+                        .cloned()
+                        .or_else(|| persisted_ids.get(&extbridge::path_hash_hex(&norm)).cloned())
+                })
                 .collect();
             let force_reload = extbridge::needs_profile_bridge_reload();
             let prof_cb = prof7.clone();
@@ -261,18 +272,20 @@ impl WebViewManager {
                                         to_remove.push(ext);
                                         continue;
                                     }
-                                    let norm = name.trim().to_lowercase();
-                                    let found_idx = desired_variants.iter().enumerate().find_map(
-                                        |(idx, vars)| {
+                                    // Match strictly by exact WebView2 extension ID bound to the staged path hash.
+                                    let found_idx = if id.is_empty() {
+                                        None
+                                    } else {
+                                        desired_ids.iter().enumerate().find_map(|(idx, known)| {
                                             if !matched.contains(&idx)
-                                                && vars.iter().any(|v| v == &norm)
+                                                && known.as_deref() == Some(id.as_str())
                                             {
                                                 Some(idx)
                                             } else {
                                                 None
                                             }
-                                        },
-                                    );
+                                        })
+                                    };
                                     if let Some(idx) = found_idx {
                                         matched.insert(idx);
                                         let mut enabled = BOOL(0);
@@ -369,13 +382,26 @@ impl WebViewManager {
         }
         let tx = self.staged_tx.clone();
         std::thread::spawn(move || {
-            let pairs = Self::stage_extension_pairs(dirs);
+            let (pairs, errs) = Self::stage_extension_pairs(dirs);
+            if !errs.is_empty() {
+                if let Ok(mut q) = stage_errs().lock() {
+                    q.extend(errs);
+                }
+            }
             let _ = tx.send(pairs);
             crate::net::notify_ui();
         });
     }
 
     pub fn poll_staged_extensions(&self) {
+        let drained_errs: Vec<String> = stage_errs()
+            .lock()
+            .ok()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        for msg in drained_errs {
+            let _ = self.tx.send(WvEvent::ExtensionError(msg));
+        }
         while let Ok(pairs) = self.staged_rx.try_recv() {
             self.apply_staged_extensions(pairs);
         }
@@ -389,7 +415,6 @@ impl WebViewManager {
         if let Some(ref u) = initial_nav {
             Self::navigate_now(webview, u);
         }
-        // Skip thread spawn + GetBrowserExtensions IPC completely when extensions are off or empty.
         if !self.extensions_enabled_in_env {
             return;
         }
@@ -421,9 +446,15 @@ impl WebViewManager {
     }
 
     fn load_extension_on_webview(&self, webview: &ICoreWebView2, orig_dir: &str) {
-        let staged_dir = extbridge::stage_extension(Path::new(orig_dir))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| orig_dir.to_string());
+        let staged_dir = match extbridge::stage_extension(Path::new(orig_dir)) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(e) => {
+                let _ = self.tx.send(WvEvent::ExtensionError(format!(
+                    "Extension staging blocked ({orig_dir}): {e}"
+                )));
+                return;
+            }
+        };
         unsafe {
             let Ok(wv13) = webview.cast::<ICoreWebView2_13>() else {
                 let _ = self
@@ -462,6 +493,9 @@ impl WebViewManager {
                             } else {
                                 String::new()
                             };
+                            if !id.is_empty() {
+                                persist_ext_id(&dir_s, &id);
+                            }
                             let _ = tx.send(WvEvent::ExtensionLoaded {
                                 name,
                                 id,
@@ -501,8 +535,8 @@ impl WebViewManager {
     document.documentElement.setAttribute('data-lumen-mv3', 'active');
   } catch(e) {}
 })();"#;
-        std::fs::write(dir.join("manifest.json"), manifest).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("content.js"), content_js).map_err(|e| e.to_string())?;
+        write_atomic(&dir.join("manifest.json"), manifest.as_bytes())?;
+        write_atomic(&dir.join("content.js"), content_js.as_bytes())?;
         Ok(dir.to_string_lossy().into_owned())
     }
 }

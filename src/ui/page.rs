@@ -27,6 +27,44 @@ thread_local! {
     static WORD_WIDTHS: RefCell<HashMap<(usize, u64), i32>> = RefCell::new(HashMap::with_capacity(256));
 }
 
+fn rel_luminance(clr: u32) -> f32 {
+    let ch = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch((clr & 0xff) as u8)
+        + 0.7152 * ch(((clr >> 8) & 0xff) as u8)
+        + 0.0722 * ch(((clr >> 16) & 0xff) as u8)
+}
+
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (hi, lo) = {
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        if la >= lb { (la, lb) } else { (lb, la) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Ensures inline CSS text colors remain readable against dark or light backgrounds (WCAG >= 3.2).
+fn ensure_contrast(fg: u32, bg: u32, fallback: u32) -> u32 {
+    if contrast_ratio(fg, bg) >= 3.2 { fg } else { fallback }
+}
+
+/// Clamps extreme light/dark inline block backgrounds so they never wash out theme text.
+fn safe_inline_bg(bg: u32, main_bg: u32, surface: u32, dark: bool) -> u32 {
+    let l = rel_luminance(bg);
+    if dark && l > 0.45 {
+        blend(surface, bg, 0.18)
+    } else if !dark && l < 0.18 {
+        blend(surface, bg, 0.15)
+    } else if contrast_ratio(bg, main_bg) < 1.05 {
+        surface
+    } else {
+        bg
+    }
+}
+
 #[inline]
 fn word_key(font: usize, word: &str) -> (usize, u64) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -71,8 +109,9 @@ unsafe fn layout_tab(tab: &mut Tab, hdc: HDC, fonts: &Fonts, win_w: i32, zoom: i
                 y += 12;
             }
             Kind::Image { src, alt, width, height, link } => {
-                let full_src =
-                    security::safe_href(src, &base_url).unwrap_or_else(|| src.clone());
+                let Some(full_src) = security::safe_href(src, &base_url) else {
+                    continue;
+                };
                 let (iw, ih) = if let Some(dec) = tab.images.get(&full_src) {
                     let max_w = (col_w - 8).min(680);
                     let mut dw = dec.width * zoom / 100;
@@ -101,18 +140,46 @@ unsafe fn layout_tab(tab: &mut Tab, hdc: HDC, fonts: &Fonts, win_w: i32, zoom: i
             }
             Kind::TableRow { cells, is_header } => {
                 let n = cells.len().max(1);
-                let cw = (col_w / n as i32).max(60);
-                let row_h = (lh + 10).max(26);
-                let mut laid = Vec::with_capacity(n);
-                for (ci, c) in cells.iter().enumerate() {
-                    let cx = left_x + ci as i32 * cw;
-                    let w_here = if ci + 1 == n {
-                        (left_x + col_w - cx).max(40)
-                    } else {
-                        cw
-                    };
-                    laid.push((cx, w_here, c.text.clone(), c.link.clone(), c.is_header));
+                let weights: Vec<i32> = cells
+                    .iter()
+                    .map(|c| (c.text.chars().count() as i32).clamp(6, 48))
+                    .collect();
+                let w_sum: i32 = weights.iter().sum::<i32>().max(1);
+                let min_cw = sc(56, dpi).min((col_w / n as i32).max(24));
+                let mut col_ws: Vec<i32> = weights
+                    .iter()
+                    .map(|wt| ((col_w as i64 * *wt as i64 / w_sum as i64) as i32).max(min_cw))
+                    .collect();
+                let cur_sum: i32 = col_ws.iter().sum();
+                if cur_sum > col_w && n > 0 {
+                    let excess = cur_sum - col_w;
+                    let max_idx = col_ws
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, v)| *v)
+                        .map(|(i, _)| i)
+                        .unwrap_or(0);
+                    col_ws[max_idx] = (col_ws[max_idx] - excess).max(min_cw);
                 }
+                let mut max_lines = 1i32;
+                let mut laid = Vec::with_capacity(n);
+                let mut cx = left_x;
+                for (ci, c) in cells.iter().enumerate() {
+                    let w_here = if ci + 1 == n {
+                        (left_x + col_w - cx).max(32)
+                    } else {
+                        col_ws[ci]
+                    };
+                    let inner = (w_here - 16).max(24);
+                    let approx_chars_per_line = (inner / sc(7, dpi).max(4)).max(4);
+                    let est_lines = ((c.text.chars().count() as i32 + approx_chars_per_line - 1)
+                        / approx_chars_per_line)
+                        .clamp(1, 5);
+                    max_lines = max_lines.max(est_lines);
+                    laid.push((cx, w_here, c.text.clone(), c.link.clone(), c.is_header));
+                    cx += w_here;
+                }
+                let row_h = (max_lines * lh + 10).max(26);
                 tab.table_rows.push(TableRowBox {
                     cells: laid,
                     x: left_x,
@@ -177,32 +244,68 @@ unsafe fn layout_tab(tab: &mut Tab, hdc: HDC, fonts: &Fonts, win_w: i32, zoom: i
 
                 if style == LineStyle::Code {
                     unsafe { SelectObject(hdc, fonts.code as *mut c_void) };
-                    let full_code: String = block.spans.iter().map(|sp| sp.text.as_str()).collect();
-                    for raw_line in full_code.lines() {
-                        let clipped: String = raw_line.chars().take(120).collect();
-                        let rw = unsafe { text_width(hdc, &clipped) };
-                        tab.lines.push(RenderedLine {
-                            runs: vec![TextRun {
-                                x: text_x,
-                                w: rw,
-                                text: clipped.clone(),
-                                link: None,
-                                bold: false,
-                                italic: false,
-                                code: true,
-                                underline: false,
-                                color: None,
-                            }],
-                            plain: clipped,
-                            y,
-                            h: row_h,
-                            style,
-                            bg: block.bg,
-                            box_x,
-                            box_w,
-                        });
-                        y += row_h;
+                    let char_w = unsafe { text_width(hdc, "M") }.max(6);
+                    let max_chars = ((max_x - text_x) / char_w).clamp(40, 240) as usize;
+                    let mut cur_runs: Vec<TextRun> = Vec::new();
+                    let mut cur_plain = String::new();
+                    let mut cx = text_x;
+                    let mut flush = |runs: &mut Vec<TextRun>, plain: &mut String, y_ref: &mut i32, cx_ref: &mut i32| {
+                        if !runs.is_empty() {
+                            tab.lines.push(RenderedLine {
+                                runs: std::mem::take(runs),
+                                plain: std::mem::take(plain),
+                                y: *y_ref,
+                                h: row_h,
+                                style,
+                                bg: block.bg,
+                                box_x,
+                                box_w,
+                            });
+                            *y_ref += row_h;
+                            *cx_ref = text_x;
+                        }
+                    };
+                    for sp in &block.spans {
+                        let parts: Vec<&str> = sp.text.split('\n').collect();
+                        for (pi, part) in parts.iter().enumerate() {
+                            if pi > 0 {
+                                flush(&mut cur_runs, &mut cur_plain, &mut y, &mut cx);
+                            }
+                            let mut rem = *part;
+                            while !rem.is_empty() {
+                                let avail_chars = (((max_x - cx) / char_w).max(8) as usize).min(max_chars);
+                                let mut take = 0usize;
+                                let mut end_byte = rem.len();
+                                for (idx, _) in rem.char_indices() {
+                                    if take >= avail_chars {
+                                        end_byte = idx;
+                                        break;
+                                    }
+                                    take += 1;
+                                }
+                                let seg = &rem[..end_byte];
+                                let rw = unsafe { text_width(hdc, seg) };
+                                cur_runs.push(TextRun {
+                                    x: cx,
+                                    w: rw,
+                                    text: seg.to_string(),
+                                    link: sp.link.clone(),
+                                    bold: sp.bold,
+                                    italic: sp.italic,
+                                    code: true,
+                                    underline: sp.underline,
+                                    color: sp.color,
+                                });
+                                cur_plain.push_str(seg);
+                                cx += rw;
+                                rem = &rem[end_byte..];
+                                if !rem.is_empty() {
+                                    flush(&mut cur_runs, &mut cur_plain, &mut y, &mut cx);
+                                }
+                            }
+                        }
                     }
+                    flush(&mut cur_runs, &mut cur_plain, &mut y, &mut cx);
                     y += bot_gap;
                     continue;
                 }
@@ -382,18 +485,19 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
             true,
         );
 
-        // Live quick status chip (RAM · Site Isolation · Trackers Blocked)
+        // Live quick status chip (TaskMgr PrivWS RAM · Site Isolation · Trackers Blocked)
         let mut r_buf = [0u8; 32];
         let mut b_buf = [0u8; 24];
-        let ram_n = if s.wv.is_booted() && s.ram_ws_mb > 0.1 {
-            s.ram_ws_mb.round() as u64
+        let ram_part = if s.ram_ws_mb >= 0.05 {
+            fmt_suffix_u64(&mut r_buf, s.ram_ws_mb.round() as u64, b" MB")
         } else {
-            s.ram_ws_mb.max(6.0).round() as u64
+            "— MB"
         };
         let chip_txt = format!(
-            "{}  ·  Site Isolation  ·  {} trackers blocked",
-            fmt_suffix_u64(&mut r_buf, ram_n, b" MB"),
+            "{}  ·  Site Isolation  ·  {} trackers blocked{}",
+            ram_part,
             fmt_u64(&mut b_buf, s.wv.adblock_count()),
+            if s.private_mode { "  ·  Private" } else { "" },
         );
         let chip_w = (text_width(hdc, &chip_txt) + sc(34, dpi)).min(w - sc(48, dpi));
         let chip_h = sc(22, dpi);
@@ -790,7 +894,7 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
             for (cx, cw, txt, link, is_hdr) in &tr.cells {
                 SelectObject(hdc, if *is_hdr { fonts.bold } else { fonts.normal } as *mut c_void);
                 let clr = if link.is_some() { th.accent } else { th.text };
-                text_at(hdc, *cx + 8, y, *cw - 14, tr.h, txt, clr, false);
+                let _ = draw_wrapped(hdc, txt, *cx + 8, y + 5, (*cw - 14).max(16), clr);
                 fill_rect(hdc, &RECT { left: *cx, top: y, right: *cx + 1, bottom: y + tr.h }, th.border);
             }
         }
@@ -894,10 +998,11 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                 }
                 _ => {
                     if let Some(bg) = line.bg {
+                        let safe_bg = safe_inline_bg(bg, th.main_bg, th.surface, th.dark);
                         fill_rect(
                             hdc,
                             &RECT { left: line.box_x, top: y, right: line.box_x + line.box_w, bottom: y + line.h },
-                            bg,
+                            safe_bg,
                         );
                     }
                 }
@@ -947,14 +1052,22 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                     );
                 }
 
+                let row_bg = match line.style {
+                    LineStyle::Code => th.code_bg,
+                    LineStyle::Blockquote | LineStyle::Nav => th.surface,
+                    _ => line
+                        .bg
+                        .map(|b| safe_inline_bg(b, th.main_bg, th.surface, th.dark))
+                        .unwrap_or(th.main_bg),
+                };
                 let clr = if find_hit {
                     th.gold
                 } else if run.link.is_some() {
-                    th.accent
+                    ensure_contrast(th.accent, row_bg, th.text)
                 } else if let Some(c) = run.color {
-                    c
+                    ensure_contrast(c, row_bg, th.text)
                 } else if matches!(line.style, LineStyle::Heading(_)) {
-                    th.heading
+                    ensure_contrast(th.heading, row_bg, th.text)
                 } else {
                     th.text
                 };
@@ -1003,5 +1116,86 @@ pub unsafe fn paint_scrollbar(s: &State, hdc: HDC, w: i32, h: i32) {
             clr,
             3,
         );
+    }
+}
+
+/// Security interstitial page (`lumen://warning`) for TLS errors, phishing, homographs, and blocked sites.
+pub unsafe fn paint_warning(s: &mut State, hdc: HDC, w: i32, h: i32) {
+    let th = s.theme;
+    let dpi = s.dpi;
+    let top = s.top_h();
+    s.ensure_fonts();
+    let fptr = s.fonts_ref() as *const Fonts;
+    let tab = &s.tabs[s.active];
+    let reason = tab
+        .security_warning
+        .as_deref()
+        .unwrap_or_else(|| {
+            if tab.status.starts_with("BLOCKED") {
+                tab.status.as_str()
+            } else {
+                "This connection or website was blocked by Lumen's safety shield."
+            }
+        });
+    let card_w = sc(560, dpi).min((w - sc(48, dpi)).max(sc(320, dpi)));
+    let card_h = sc(290, dpi);
+    let cx = (w - card_w) / 2;
+    let cy = top + ((h - top - card_h) / 2).max(sc(28, dpi));
+
+    unsafe {
+        let fonts = &*fptr;
+        let card = RECT { left: cx, top: cy, right: cx + card_w, bottom: cy + card_h };
+        fill_round_shadow(hdc, &card, th.surface, blend(th.border, th.danger, 0.55), 16);
+        fill_round(
+            hdc,
+            &RECT { left: cx + sc(24, dpi), top: cy + 1, right: cx + card_w - sc(24, dpi), bottom: cy + 4 },
+            th.danger,
+            2,
+        );
+        draw_icon(hdc, Icon::ShieldAlert, cx + sc(48, dpi), cy + sc(54, dpi), sc(42, dpi), th.danger);
+        SelectObject(hdc, fonts.h1 as *mut c_void);
+        text_at(hdc, cx + sc(84, dpi), cy + sc(32, dpi), card_w - sc(108, dpi), sc(36, dpi), "Site Blocked for Safety", th.text, false);
+        SelectObject(hdc, fonts.ui as *mut c_void);
+        let _ = draw_wrapped(hdc, reason, cx + sc(34, dpi), cy + sc(94, dpi), card_w - sc(68, dpi), th.danger);
+        SelectObject(hdc, fonts.ui_small as *mut c_void);
+        let _ = draw_wrapped(
+            hdc,
+            "Lumen refused to load untrusted certificates, deceptive look-alike domains, unsafe URI schemes, or flagged phishing/malware targets. You can safely return to the previous page or open a clean New Tab.",
+            cx + sc(34, dpi),
+            cy + sc(150, dpi),
+            card_w - sc(68, dpi),
+            th.dim,
+        );
+
+        let btn_h = sc(38, dpi);
+        let by = cy + card_h - sc(64, dpi);
+        let b1 = RECT { left: cx + sc(34, dpi), top: by, right: cx + sc(214, dpi), bottom: by + btn_h };
+        let b2 = RECT { left: b1.right + sc(12, dpi), top: by, right: b1.right + sc(192, dpi), bottom: by + btn_h };
+        fill_round(hdc, &b1, th.green, 10);
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        text_at(hdc, b1.left, b1.top, b1.right - b1.left, btn_h, "Go Back (Safe)", rgb(16, 22, 18), true);
+        fill_round_border(hdc, &b2, th.surface_hi, th.border, 1, 10);
+        text_at(hdc, b2.left, b2.top, b2.right - b2.left, btn_h, "Return to New Tab", th.text, true);
+        s.hit_regions.push((b1.left, b1.top, b1.right, b1.bottom, "action:warning_back".into()));
+        s.hit_regions.push((b2.left, b2.top, b2.right, b2.bottom, "about:blank".into()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contrast_clamping_fixes_dark_on_dark_and_light_on_light() {
+        let dark_bg = rgb(20, 22, 27);
+        let dark_fg = rgb(30, 32, 36);
+        let white = rgb(238, 240, 245);
+        assert_eq!(ensure_contrast(dark_fg, dark_bg, white), white);
+        assert_eq!(ensure_contrast(white, dark_bg, dark_fg), white);
+
+        let light_bg = rgb(250, 250, 252);
+        let washed = safe_inline_bg(rgb(245, 245, 245), dark_bg, rgb(30, 33, 41), true);
+        assert!(rel_luminance(washed) < 0.3);
+        assert_eq!(ensure_contrast(rgb(245, 245, 245), light_bg, rgb(24, 26, 31)), rgb(24, 26, 31));
     }
 }

@@ -30,9 +30,8 @@ windows = { version = "0.62", features = [
 miniz_oxide = "0.8"
 
 [profile.dev]
-opt-level = "z"
-lto = true
-strip = true
+opt-level = 1
+debug = 0
 
 [profile.release]
 opt-level = "z"

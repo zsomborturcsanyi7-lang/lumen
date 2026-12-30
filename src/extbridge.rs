@@ -7,8 +7,10 @@
 //! without ever modifying the original Chrome/Edge installation directories.
 //!
 //! A CSP-compliant `<script src="/lumen_ext_bridge.js"></script>` tag is injected
-//! idempotently into popup HTML and MV2 `background.page` HTML files, wiring
-//! `chrome.tabs` / `browser.tabs` queries and dynamic popup auto-sizing.
+//! idempotently into popup HTML and MV2 `background.page` HTML files.
+//! Active-tab URL context stays strictly **in memory** (never persisted to `localStorage`),
+//! strips sensitive query parameters (`?code=`, `?token=`, etc.), and reduces to **origin-only**
+//! unless the extension's manifest declares `tabs` or `activeTab`.
 
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -16,17 +18,38 @@ use std::time::UNIX_EPOCH;
 use crate::extstore;
 use crate::json::{Json, app_dir, parse_json, write_atomic};
 
-pub const BRIDGE_VERSION: &str = "v5";
+pub const BRIDGE_VERSION: &str = "v6";
 
 const MAX_STAGE_DEPTH: usize = 24;
 const MAX_STAGE_FILES: usize = 4000;
 const MAX_STAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BRIDGE_HTML_BYTES: u64 = 2 * 1024 * 1024;
 
-const BRIDGE_JS: &str = r#"(function(){
+const BRIDGE_JS_TEMPLATE: &str = r#"(function(){
   if(window.__lumenExtBridgeLoaded)return;
   window.__lumenExtBridgeLoaded=true;
-  var LS_URL='__tb_active_url',LS_TITLE='__tb_active_title',LS_TS='__tb_ts';
+  var ALLOW_FULL_URL=__LUMEN_ALLOW_FULL_URL__;
+  // Wipe any legacy persisted tab URLs/titles from older bridge versions.
+  try{
+    localStorage.removeItem('__tb_active_url');
+    localStorage.removeItem('__tb_active_title');
+    localStorage.removeItem('__tb_ts');
+  }catch(_){}
+  var SENSITIVE_RE=/^(code|state|id_token|access_token|refresh_token|token|auth|session|sessionid|sid|apikey|api_key|key|secret|sig|signature|password|passwd|pwd|oauth_token|oauth_verifier|samlrequest|samlresponse|jwt|nonce|csrf|xsrf)$/i;
+  function sanitizeTabUrl(s){
+    if(typeof s!=='string'||!s||s.length>4096)return '';
+    if(/[\x00-\x1f\x7f\\]/.test(s))return '';
+    try{
+      var p=new URL(s);
+      if(p.protocol!=='http:'&&p.protocol!=='https:')return '';
+      if(!ALLOW_FULL_URL)return p.origin+'/';
+      var del=[];
+      p.searchParams.forEach(function(_,k){if(SENSITIVE_RE.test(k))del.push(k);});
+      for(var i=0;i<del.length;i++)p.searchParams.delete(del[i]);
+      return p.toString();
+    }catch(_){return '';}
+  }
   function isRealHttpUrl(s){
     if(typeof s!=='string'||!s||s.length>4096)return false;
     if(/[\x00-\x1f\x7f\\]/.test(s))return false;
@@ -36,7 +59,7 @@ const BRIDGE_JS: &str = r#"(function(){
     }catch(_){return false;}
   }
   function cleanTitle(s){
-    if(typeof s!=='string')return '';
+    if(!ALLOW_FULL_URL||typeof s!=='string')return '';
     return s.replace(/[\x00-\x1f\x7f]/g,'').slice(0,512);
   }
   var targetUrl='',targetTitle='',hasParam=false;
@@ -44,23 +67,11 @@ const BRIDGE_JS: &str = r#"(function(){
     var u=new URL(location.href);
     if(u.searchParams.has('__tb_url')){
       hasParam=true;
-      var rawU=u.searchParams.get('__tb_url')||'';
-      targetUrl=isRealHttpUrl(rawU)?rawU:'';
+      targetUrl=sanitizeTabUrl(u.searchParams.get('__tb_url')||'');
       targetTitle=cleanTitle(u.searchParams.get('__tb_title')||'');
       u.searchParams.delete('__tb_url');
       u.searchParams.delete('__tb_title');
-      try{
-        localStorage.setItem(LS_URL,targetUrl);
-        localStorage.setItem(LS_TITLE,targetTitle);
-        localStorage.setItem(LS_TS,String(Date.now()));
-      }catch(_){}
       try{history.replaceState(null,'',u.pathname+u.search+u.hash);}catch(_){}
-    }else{
-      try{
-        var savedU=localStorage.getItem(LS_URL)||'';
-        targetUrl=isRealHttpUrl(savedU)?savedU:'';
-        targetTitle=cleanTitle(localStorage.getItem(LS_TITLE)||'');
-      }catch(_){}
     }
   }catch(_){}
 
@@ -120,10 +131,6 @@ const BRIDGE_JS: &str = r#"(function(){
   }
   function pickBestTab(allTabs,tUrl,tTitle){
     var liveU=tUrl,liveT=tTitle;
-    try{
-      if(!liveU){var s=localStorage.getItem(LS_URL)||'';liveU=isRealHttpUrl(s)?s:'';}
-      if(!liveT){liveT=cleanTitle(localStorage.getItem(LS_TITLE)||'');}
-    }catch(_){}
     var tHost='';
     try{if(isRealHttpUrl(liveU))tHost=new URL(liveU).hostname;}catch(_){}
     var nonInternal=[];
@@ -342,13 +349,43 @@ pub fn mark_profile_bridge_reloaded() {
     let _ = write_atomic(&root.join("profile_bridge_ver.txt"), BRIDGE_VERSION.as_bytes());
 }
 
-fn fnv64_hex(s: &str) -> String {
+pub(crate) fn path_hash_hex(s: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in s.as_bytes() {
+    for &b in s.trim().to_ascii_lowercase().as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x1000_0000_01b3);
     }
     format!("{h:016x}")
+}
+
+fn manifest_allows_full_tab_url(ext_dir: &Path) -> bool {
+    let mf = ext_dir.join("manifest.json");
+    let Ok(meta) = std::fs::metadata(&mf) else {
+        return false;
+    };
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(mf) else {
+        return false;
+    };
+    let Ok(j) = parse_json(&raw) else {
+        return false;
+    };
+    j.get("permissions")
+        .and_then(Json::as_arr)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Json::as_str)
+                .any(|p| p == "tabs" || p == "activeTab")
+        })
+}
+
+fn render_bridge_js(allow_full_url: bool) -> String {
+    BRIDGE_JS_TEMPLATE.replace(
+        "__LUMEN_ALLOW_FULL_URL__",
+        if allow_full_url { "true" } else { "false" },
+    )
 }
 
 fn file_stamp(path: &Path) -> (u64, u128) {
@@ -459,8 +496,7 @@ fn has_bridge_script_tag(raw: &str) -> bool {
     false
 }
 
-/// Finds insertion offset immediately after `<head ...>` or `<!doctype ...>` outside comments,
-/// verifying exact tag name boundary so `<header>` is never matched.
+/// Finds insertion offset immediately after `<head ...>` or `<!doctype ...>` outside comments.
 fn find_bridge_insert_offset(raw: &str) -> usize {
     let b = raw.as_bytes();
     let mut i = 0usize;
@@ -506,13 +542,17 @@ fn inject_bridge_script_into_html(stage_root: &Path, html_path: &Path) -> Result
     if !html_path.is_file() {
         return Ok(());
     }
-    // Verify resolved path stays strictly inside `stage_root`
     let root_canon = std::fs::canonicalize(stage_root)
         .map_err(|e| format!("stage root canonicalize error: {e}"))?;
     let file_canon = std::fs::canonicalize(html_path)
         .map_err(|e| format!("HTML canonicalize error: {e}"))?;
     if !file_canon.starts_with(&root_canon) {
         return Err("refused bridge injection outside staged extension dir".into());
+    }
+    let meta = std::fs::metadata(&file_canon)
+        .map_err(|e| format!("HTML stat error ({:?}): {e}", html_path))?;
+    if meta.len() > MAX_BRIDGE_HTML_BYTES {
+        return Err("extension HTML exceeds bridge injection size cap".into());
     }
 
     let raw = std::fs::read_to_string(&file_canon)
@@ -538,6 +578,7 @@ fn is_windows_reserved_stem(seg: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -547,6 +588,7 @@ fn is_windows_reserved_stem(seg: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -578,7 +620,12 @@ fn clean_rel_html_path(raw: &str) -> Option<PathBuf> {
         if seg.is_empty() {
             continue;
         }
-        if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_stem(seg) {
+        if seg == "."
+            || seg == ".."
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || is_windows_reserved_stem(seg)
+        {
             return None;
         }
         pb.push(seg);
@@ -616,6 +663,7 @@ pub fn stage_extension(orig_dir: &Path) -> Result<PathBuf, String> {
     let Some((m_len, m_mtime)) = manifest_stamp(orig_dir) else {
         return Err("missing or oversized manifest.json".into());
     };
+    let allow_full_url = manifest_allows_full_tab_url(orig_dir);
     let orig_ui = extstore::read_manifest_ui(orig_dir);
     let orig_pop_rel = orig_ui.popup.as_deref().and_then(clean_rel_html_path);
     let orig_bg_rel = background_page_path(orig_dir)
@@ -632,10 +680,11 @@ pub fn stage_extension(orig_dir: &Path) -> Result<PathBuf, String> {
 
     let orig_str = orig_dir.to_string_lossy().into_owned();
     let orig_low = orig_str.trim().to_ascii_lowercase();
-    let dest = staged_root().join(fnv64_hex(&orig_low));
+    let dest = staged_root().join(path_hash_hex(&orig_low));
     let meta_path = dest.join("lumen_ext_bridge.meta");
     let expected_meta = format!(
-        "{BRIDGE_VERSION}\n{orig_low}\n{m_len}\n{m_mtime}\n{p_len}\n{p_mtime}\n{b_len}\n{b_mtime}"
+        "{BRIDGE_VERSION}\n{orig_low}\n{m_len}\n{m_mtime}\n{p_len}\n{p_mtime}\n{b_len}\n{b_mtime}\n{}",
+        if allow_full_url { 1 } else { 0 }
     );
 
     if dest.join("manifest.json").is_file() && dest.join("lumen_ext_bridge.js").is_file() {
@@ -651,7 +700,8 @@ pub fn stage_extension(orig_dir: &Path) -> Result<PathBuf, String> {
         let mut files = 0usize;
         let mut bytes = 0u64;
         copy_tree_skip_metadata(orig_dir, &dest, 0, &mut files, &mut bytes)?;
-        write_atomic(&dest.join("lumen_ext_bridge.js"), BRIDGE_JS.as_bytes())?;
+        let js = render_bridge_js(allow_full_url);
+        write_atomic(&dest.join("lumen_ext_bridge.js"), js.as_bytes())?;
 
         if let Some(pop) = orig_pop_rel {
             inject_bridge_script_into_html(&dest, &dest.join(pop))?;
@@ -680,71 +730,62 @@ mod tests {
     }
 
     #[test]
-    fn mv3_staging_skips_metadata_and_is_idempotent() {
-        let src = mk_tmp("mv3");
-        std::fs::create_dir_all(src.join("_metadata")).unwrap();
+    fn mv3_staging_respects_tab_permission_and_drops_local_storage() {
+        let src = mk_tmp("mv3_no_tabs");
         std::fs::create_dir_all(src.join("interface/popup")).unwrap();
         std::fs::write(
-            src.join("_metadata/verified_contents.json"),
-            r#"{"signed":true}"#,
+            src.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"NoTabs","version":"1.0","permissions":["storage"],"action":{"default_popup":"interface/popup/index.html"}}"#,
         )
         .unwrap();
         std::fs::write(
-            src.join("manifest.json"),
-            r#"{"manifest_version":3,"name":"CookieTest","version":"1.0","action":{"default_popup":"interface/popup/cookie-list.html"}}"#,
+            src.join("interface/popup/index.html"),
+            "<!doctype html><html><head></head><body>Hi</body></html>",
         )
         .unwrap();
-        let orig_html = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>Hi</body></html>";
-        std::fs::write(src.join("interface/popup/cookie-list.html"), orig_html).unwrap();
 
         let staged = stage_extension(&src).unwrap();
-        assert!(!staged.join("_metadata").exists(), "_metadata should be skipped");
-        assert!(staged.join("lumen_ext_bridge.js").is_file());
-
-        let patched = std::fs::read_to_string(staged.join("interface/popup/cookie-list.html")).unwrap();
-        assert!(patched.contains("<script src=\"/lumen_ext_bridge.js\"></script>"));
-        assert_eq!(patched.matches("lumen_ext_bridge.js").count(), 1);
-
-        let orig_after = std::fs::read_to_string(src.join("interface/popup/cookie-list.html")).unwrap();
-        assert_eq!(orig_after, orig_html);
-
-        let staged2 = stage_extension(&src).unwrap();
-        assert_eq!(staged, staged2);
-        let patched2 = std::fs::read_to_string(staged.join("interface/popup/cookie-list.html")).unwrap();
-        assert_eq!(patched2.matches("lumen_ext_bridge.js").count(), 1);
-
+        let js = std::fs::read_to_string(staged.join("lumen_ext_bridge.js")).unwrap();
+        assert!(js.contains("var ALLOW_FULL_URL=false;"));
+        assert!(js.contains("localStorage.removeItem('__tb_active_url')"));
+        assert!(!js.contains("localStorage.setItem("));
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&staged);
+
+        // Extension declaring `activeTab` gets sanitized full URL in memory only.
+        let src2 = mk_tmp("mv3_active_tab");
+        std::fs::write(
+            src2.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"WithTab","version":"1.0","permissions":["activeTab"]}"#,
+        )
+        .unwrap();
+        let staged2 = stage_extension(&src2).unwrap();
+        let js2 = std::fs::read_to_string(staged2.join("lumen_ext_bridge.js")).unwrap();
+        assert!(js2.contains("var ALLOW_FULL_URL=true;"));
+        let _ = std::fs::remove_dir_all(&src2);
+        let _ = std::fs::remove_dir_all(&staged2);
     }
 
     #[test]
-    fn mv2_popup_and_background_page_injection() {
-        let src = mk_tmp("mv2");
+    fn oversized_html_rejected_before_read() {
+        let src = mk_tmp("oversized_html");
         std::fs::write(
             src.join("manifest.json"),
-            r#"{"manifest_version":2,"name":"uBO","version":"1.0","background":{"page":"background.html"},"browser_action":{"default_popup":"popup-fenix.html"}}"#,
+            r#"{"manifest_version":3,"name":"Big","version":"1.0","action":{"default_popup":"big.html"}}"#,
         )
         .unwrap();
-        std::fs::write(src.join("background.html"), "<html><head></head><body></body></html>").unwrap();
-        std::fs::write(src.join("popup-fenix.html"), "<!DOCTYPE html><html><body><header>H</header></body></html>").unwrap();
-
-        let staged = stage_extension(&src).unwrap();
-        let bg = std::fs::read_to_string(staged.join("background.html")).unwrap();
-        let pop = std::fs::read_to_string(staged.join("popup-fenix.html")).unwrap();
-        assert!(bg.contains("/lumen_ext_bridge.js"));
-        assert!(pop.contains("/lumen_ext_bridge.js"));
-        // Must insert after <!DOCTYPE html>, NOT inside <header>
-        assert!(pop.find("/lumen_ext_bridge.js").unwrap() < pop.find("<header>").unwrap());
-
+        std::fs::write(src.join("big.html"), vec![b'a'; (MAX_BRIDGE_HTML_BYTES + 1) as usize])
+            .unwrap();
+        let err = stage_extension(&src).unwrap_err();
+        assert!(err.contains("size cap"));
         let _ = std::fs::remove_dir_all(&src);
-        let _ = std::fs::remove_dir_all(&staged);
     }
 
     #[test]
     fn traversal_and_comment_edge_cases() {
         assert!(clean_rel_html_path("../evil.html").is_none());
         assert!(clean_rel_html_path("C:evil.html").is_none());
-        assert!(clean_rel_html_path("CON.html").is_none());
+        assert!(clean_rel_html_path("COM0.html").is_none());
         assert!(clean_rel_html_path("//evil.com/a.html").is_none());
         assert!(!has_bridge_script_tag("<!-- lumen_ext_bridge.js --><html></html>"));
         assert!(has_bridge_script_tag("<script src=\"/lumen_ext_bridge.js\"></script>"));

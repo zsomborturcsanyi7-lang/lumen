@@ -1,7 +1,8 @@
 //! Persistent local storage: history, bookmarks, reading list, session restore,
 //! downloads, settings, profile hints, and extensions.
-//! No database engine or SQLite — atomic hex-encoded flat files with zero telemetry.
+//! No database engine or SQLite — bounded, validated, atomic hex-encoded flat files.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::json::{app_dir, write_atomic};
@@ -11,19 +12,27 @@ const MAX_BOOKMARKS: usize = 500;
 const MAX_READING: usize = 500;
 const MAX_SESSION_TABS: usize = 64;
 const MAX_DOWNLOADS: usize = 100;
+const MAX_EXT_DIRS: usize = 64;
 const MAX_SHIELD_ALLOWLIST: usize = 200;
+
+const MAX_LIST_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+const MAX_URL_BYTES: usize = 2048;
+const MAX_TITLE_BYTES: usize = 256;
+const MAX_FILENAME_BYTES: usize = 260;
+const MAX_PATH_BYTES: usize = 1024;
 
 const HEX_TABLE: &[u8; 16] = b"0123456789abcdef";
 
 #[inline]
 fn hex(s: &str) -> String {
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX_TABLE[(b >> 4) as usize]);
-        out.push(HEX_TABLE[(b & 0x0f) as usize]);
+        out.push(HEX_TABLE[(b >> 4) as usize] as char);
+        out.push(HEX_TABLE[(b & 0x0f) as usize] as char);
     }
-    String::from_utf8(out).unwrap_or_default()
+    out
 }
 
 #[inline]
@@ -52,6 +61,56 @@ fn unhex(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+fn read_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+#[inline]
+fn has_control_bytes(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+#[inline]
+fn is_http_url(u: &str) -> bool {
+    if u.is_empty() || u.len() > MAX_URL_BYTES || has_control_bytes(u) {
+        return false;
+    }
+    let b = u.as_bytes();
+    b.len() >= 8
+        && (b[..7].eq_ignore_ascii_case(b"http://") || b[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+#[inline]
+fn cap_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn count_valid_lines(path: &Path, max_bytes: u64, expected_tabs: Option<usize>) -> usize {
+    let Some(raw) = read_bounded(path, max_bytes) else {
+        return 0;
+    };
+    raw.lines()
+        .filter(|line| {
+            !line.is_empty()
+                && match expected_tabs {
+                    Some(n) => line.bytes().filter(|&b| b == b'\t').count() == n,
+                    None => true,
+                }
+        })
+        .count()
+}
+
 fn history_path() -> PathBuf {
     app_dir().join("history.txt")
 }
@@ -75,31 +134,44 @@ fn wv2_ext_list_path() -> PathBuf {
 }
 
 pub fn add_history(url: &str) {
-    if url == "about:blank" || url.starts_with("lumen://") {
+    if !is_http_url(url) {
         return;
     }
-    let mut lines: Vec<String> = std::fs::read_to_string(history_path())
+    let p = history_path();
+    let mut lines: Vec<String> = read_bounded(&p, MAX_LIST_FILE_BYTES)
         .unwrap_or_default()
         .lines()
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
     let encoded = hex(url);
+    let oversized = lines.len() > MAX_HISTORY;
     if lines.last().map(|s| s.as_str()) == Some(encoded.as_str()) {
+        if oversized {
+            lines.drain(..lines.len() - MAX_HISTORY);
+            let _ = write_atomic(&p, lines.join("\n").as_bytes());
+        }
         return;
     }
     lines.push(encoded);
     if lines.len() > MAX_HISTORY {
         lines.drain(..lines.len() - MAX_HISTORY);
     }
-    let _ = write_atomic(&history_path(), lines.join("\n").as_bytes());
+    let _ = write_atomic(&p, lines.join("\n").as_bytes());
 }
 
 pub fn history() -> Vec<String> {
-    std::fs::read_to_string(history_path())
+    read_bounded(&history_path(), MAX_LIST_FILE_BYTES)
         .unwrap_or_default()
         .lines()
         .filter_map(unhex)
+        .filter(|u| is_http_url(u))
+        .take(MAX_HISTORY)
         .collect()
+}
+
+pub fn history_count() -> usize {
+    count_valid_lines(&history_path(), MAX_LIST_FILE_BYTES, None).min(MAX_HISTORY)
 }
 
 pub fn clear_history() {
@@ -107,15 +179,17 @@ pub fn clear_history() {
 }
 
 pub fn add_history_bulk(urls: &[String]) -> usize {
-    let mut lines: Vec<String> = std::fs::read_to_string(history_path())
+    let p = history_path();
+    let mut lines: Vec<String> = read_bounded(&p, MAX_LIST_FILE_BYTES)
         .unwrap_or_default()
         .lines()
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
-    let mut seen: std::collections::HashSet<String> = lines.iter().cloned().collect();
+    let mut seen: HashSet<String> = lines.iter().cloned().collect();
     let mut added = 0usize;
     for u in urls {
-        if !(u.starts_with("http://") || u.starts_with("https://")) {
+        if !is_http_url(u) {
             continue;
         }
         let h = hex(u);
@@ -124,10 +198,13 @@ pub fn add_history_bulk(urls: &[String]) -> usize {
             added += 1;
         }
     }
-    if lines.len() > MAX_HISTORY {
+    let trimmed = lines.len() > MAX_HISTORY;
+    if trimmed {
         lines.drain(..lines.len() - MAX_HISTORY);
     }
-    let _ = write_atomic(&history_path(), lines.join("\n").as_bytes());
+    if added > 0 || trimmed {
+        let _ = write_atomic(&p, lines.join("\n").as_bytes());
+    }
     added
 }
 
@@ -137,77 +214,119 @@ pub struct Bookmark {
     pub url: String,
 }
 
-pub fn bookmarks() -> Vec<Bookmark> {
-    let defaults = [
+fn default_bookmarks() -> Vec<Bookmark> {
+    [
         ("DuckDuckGo", "https://lite.duckduckgo.com/lite/"),
         ("YouTube", "https://www.youtube.com/"),
         ("Spotify", "https://open.spotify.com/"),
         ("Twitch", "https://www.twitch.tv/"),
         ("Example", "https://example.com/"),
         ("Wikipedia", "https://en.wikipedia.org/wiki/Main_Page"),
-    ];
-    let raw = std::fs::read_to_string(bookmarks_path()).unwrap_or_default();
+    ]
+    .iter()
+    .map(|(l, u)| Bookmark {
+        label: l.to_string(),
+        url: u.to_string(),
+    })
+    .collect()
+}
+
+fn load_bookmarks_from(path: &Path) -> Vec<Bookmark> {
+    if !path.exists() {
+        return default_bookmarks();
+    }
+    let Some(raw) = read_bounded(path, MAX_LIST_FILE_BYTES) else {
+        return default_bookmarks();
+    };
+    // Empty existing file means the user explicitly removed all bookmarks (do not resurrect defaults).
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
     let mut out: Vec<Bookmark> = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_BOOKMARKS {
+            break;
+        }
         let mut p = line.splitn(2, '\t');
         if let (Some(l), Some(u)) = (p.next(), p.next()) {
             if let (Some(label), Some(url)) = (unhex(l), unhex(u)) {
-                out.push(Bookmark { label, url });
+                if is_http_url(&url) && !has_control_bytes(&label) {
+                    out.push(Bookmark {
+                        label: cap_utf8(&label, MAX_TITLE_BYTES),
+                        url,
+                    });
+                }
             }
         }
     }
+    // Non-empty file with zero valid entries indicates corruption -> fall back to defaults.
     if out.is_empty() {
-        out = defaults
-            .iter()
-            .map(|(l, u)| Bookmark {
-                label: l.to_string(),
-                url: u.to_string(),
-            })
-            .collect();
+        default_bookmarks()
+    } else {
+        out
     }
-    out
 }
 
-fn save_bookmarks(all: &[Bookmark]) {
+pub fn bookmarks() -> Vec<Bookmark> {
+    load_bookmarks_from(&bookmarks_path())
+}
+
+fn save_bookmarks_to(path: &Path, all: &[Bookmark]) {
     let body = all
         .iter()
+        .filter(|b| is_http_url(&b.url))
+        .take(MAX_BOOKMARKS)
         .map(|b| format!("{}\t{}", hex(&b.label), hex(&b.url)))
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = write_atomic(&bookmarks_path(), body.as_bytes());
+    let _ = write_atomic(path, body.as_bytes());
+}
+
+fn save_bookmarks(all: &[Bookmark]) {
+    save_bookmarks_to(&bookmarks_path(), all);
 }
 
 pub fn add_bookmark(label: &str, url: &str) {
-    let mut all = bookmarks();
-    if all.len() >= MAX_BOOKMARKS {
+    if !is_http_url(url) {
         return;
     }
-    if !all.iter().any(|b| b.url == url) {
-        all.push(Bookmark {
-            label: label.chars().take(36).collect(),
-            url: url.to_string(),
-        });
+    let mut all = bookmarks();
+    if all.len() >= MAX_BOOKMARKS || all.iter().any(|b| b.url == url) {
+        return;
     }
+    let clean_lbl: String = if label.trim().is_empty() {
+        url.chars().take(32).collect()
+    } else {
+        label.trim().chars().take(36).collect()
+    };
+    all.push(Bookmark {
+        label: clean_lbl,
+        url: url.to_string(),
+    });
     save_bookmarks(&all);
 }
 
 pub fn remove_bookmark(url: &str) {
     let mut all = bookmarks();
+    let before = all.len();
     all.retain(|b| b.url != url);
-    save_bookmarks(&all);
+    if all.len() != before {
+        save_bookmarks(&all);
+    }
 }
 
 pub fn add_bookmarks_bulk(items: &[(String, String)]) -> usize {
     let mut all = bookmarks();
+    let mut seen: HashSet<String> = all.iter().map(|b| b.url.clone()).collect();
     let mut added = 0usize;
     for (label, url) in items {
         if all.len() >= MAX_BOOKMARKS {
             break;
         }
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        if !is_http_url(url) {
             continue;
         }
-        if !all.iter().any(|b| b.url == *url) {
+        if seen.insert(url.clone()) {
             let clean_lbl: String = if label.trim().is_empty() {
                 url.chars().take(32).collect()
             } else {
@@ -252,7 +371,7 @@ fn format_bookmarks_html(items: &[Bookmark]) -> (String, usize) {
     );
     let mut exported = 0usize;
     for b in items {
-        if !(b.url.starts_with("http://") || b.url.starts_with("https://")) {
+        if !is_http_url(&b.url) {
             continue;
         }
         out.push_str("    <DT><A HREF=\"");
@@ -281,14 +400,20 @@ pub struct ReadingItem {
 }
 
 fn load_reading_from(path: &Path) -> Vec<ReadingItem> {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let raw = read_bounded(path, MAX_LIST_FILE_BYTES).unwrap_or_default();
     let mut out = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_READING {
+            break;
+        }
         let mut p = line.splitn(2, '\t');
         if let (Some(t), Some(u)) = (p.next(), p.next()) {
             if let (Some(title), Some(url)) = (unhex(t), unhex(u)) {
-                if url.starts_with("http://") || url.starts_with("https://") {
-                    out.push(ReadingItem { title, url });
+                if is_http_url(&url) && !has_control_bytes(&title) {
+                    out.push(ReadingItem {
+                        title: cap_utf8(&title, MAX_TITLE_BYTES),
+                        url,
+                    });
                 }
             }
         }
@@ -299,6 +424,8 @@ fn load_reading_from(path: &Path) -> Vec<ReadingItem> {
 fn save_reading_to(path: &Path, items: &[ReadingItem]) {
     let body = items
         .iter()
+        .filter(|r| is_http_url(&r.url))
+        .take(MAX_READING)
         .map(|r| format!("{}\t{}", hex(&r.title), hex(&r.url)))
         .collect::<Vec<_>>()
         .join("\n");
@@ -309,8 +436,12 @@ pub fn reading_list() -> Vec<ReadingItem> {
     load_reading_from(&reading_list_path())
 }
 
+pub fn reading_count() -> usize {
+    count_valid_lines(&reading_list_path(), MAX_LIST_FILE_BYTES, Some(1)).min(MAX_READING)
+}
+
 pub fn add_reading_item(title: &str, url: &str) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !is_http_url(url) {
         return;
     }
     let p = reading_list_path();
@@ -349,10 +480,10 @@ pub fn clear_reading() {
 }
 
 fn is_valid_session_url(u: &str) -> bool {
-    u == "about:blank"
-        || u.starts_with("http://")
-        || u.starts_with("https://")
-        || u.starts_with("lumen://")
+    if u.is_empty() || u.len() > MAX_URL_BYTES || has_control_bytes(u) {
+        return false;
+    }
+    u == "about:blank" || is_http_url(u) || u.starts_with("lumen://")
 }
 
 fn save_session_to(path: &Path, urls_and_pinned: &[(String, bool)]) {
@@ -369,7 +500,7 @@ fn save_session_to(path: &Path, urls_and_pinned: &[(String, bool)]) {
 }
 
 fn load_session_from(path: &Path) -> Vec<(String, bool)> {
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let raw = read_bounded(path, MAX_SMALL_FILE_BYTES).unwrap_or_default();
     let mut out = Vec::new();
     for line in raw.lines() {
         if out.len() >= MAX_SESSION_TABS {
@@ -410,9 +541,12 @@ pub struct DownloadItem {
 }
 
 pub fn downloads() -> Vec<DownloadItem> {
-    let raw = std::fs::read_to_string(downloads_path()).unwrap_or_default();
+    let raw = read_bounded(&downloads_path(), MAX_LIST_FILE_BYTES).unwrap_or_default();
     let mut out = Vec::new();
     for line in raw.lines() {
+        if out.len() >= MAX_DOWNLOADS {
+            break;
+        }
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() == 4 {
             if let (Some(f), Some(p), Some(u), Ok(kb)) = (
@@ -421,23 +555,40 @@ pub fn downloads() -> Vec<DownloadItem> {
                 unhex(parts[2]),
                 parts[3].parse::<usize>(),
             ) {
-                out.push(DownloadItem {
-                    filename: f,
-                    path: p,
-                    url: u,
-                    size_kb: kb,
-                });
+                if (u.is_empty() || is_http_url(&u))
+                    && !has_control_bytes(&f)
+                    && !has_control_bytes(&p)
+                {
+                    out.push(DownloadItem {
+                        filename: cap_utf8(&f, MAX_FILENAME_BYTES),
+                        path: cap_utf8(&p, MAX_PATH_BYTES),
+                        url: u,
+                        size_kb: kb,
+                    });
+                }
             }
         }
     }
     out
 }
 
+pub fn downloads_count() -> usize {
+    count_valid_lines(&downloads_path(), MAX_LIST_FILE_BYTES, Some(3)).min(MAX_DOWNLOADS)
+}
+
+pub fn clear_downloads() {
+    let _ = write_atomic(&downloads_path(), b"");
+}
+
 pub fn add_download(filename: &str, path: &str, url: &str, size_kb: usize) {
+    if (!url.is_empty() && !is_http_url(url)) || has_control_bytes(filename) || has_control_bytes(path)
+    {
+        return;
+    }
     let mut all = downloads();
     all.push(DownloadItem {
-        filename: filename.to_string(),
-        path: path.to_string(),
+        filename: cap_utf8(filename, MAX_FILENAME_BYTES),
+        path: cap_utf8(path, MAX_PATH_BYTES),
         url: url.to_string(),
         size_kb,
     });
@@ -463,7 +614,9 @@ pub fn add_download(filename: &str, path: &str, url: &str, size_kb: usize) {
 pub(crate) fn filter_manifest_dirs_from_raw(raw: &str) -> Vec<String> {
     raw.lines()
         .filter_map(unhex)
+        .filter(|p| p.len() <= MAX_PATH_BYTES && !has_control_bytes(p))
         .filter(|p| Path::new(p).join("manifest.json").exists())
+        .take(MAX_EXT_DIRS)
         .collect()
 }
 
@@ -471,13 +624,16 @@ pub(crate) fn filter_manifest_dirs_from_raw(raw: &str) -> Vec<String> {
 pub fn wv2_extension_dirs() -> Vec<String> {
     let list_path = wv2_ext_list_path();
     if list_path.exists() {
-        let raw = std::fs::read_to_string(&list_path).unwrap_or_default();
+        let raw = read_bounded(&list_path, MAX_SMALL_FILE_BYTES).unwrap_or_default();
         return filter_manifest_dirs_from_raw(&raw);
     }
     let mut out = Vec::new();
     let base = app_dir().join("wv2_extensions");
     if let Ok(rd) = std::fs::read_dir(&base) {
         for ent in rd.flatten() {
+            if out.len() >= MAX_EXT_DIRS {
+                break;
+            }
             let p = ent.path();
             if p.is_dir() && p.join("manifest.json").exists() {
                 let s = p.to_string_lossy().into_owned();
@@ -491,29 +647,41 @@ pub fn wv2_extension_dirs() -> Vec<String> {
 }
 
 pub fn add_wv2_extension_dir(dir: &str) {
-    let mut all = wv2_extension_dirs();
-    if !all.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
-        all.push(dir.to_string());
+    if dir.is_empty() || dir.len() > MAX_PATH_BYTES || has_control_bytes(dir) {
+        return;
     }
+    let mut all = wv2_extension_dirs();
+    if all.len() >= MAX_EXT_DIRS || all.iter().any(|d| d.eq_ignore_ascii_case(dir)) {
+        return;
+    }
+    all.push(dir.to_string());
     save_wv2_extension_dirs(&all);
 }
 
 pub fn remove_wv2_extension_dir(dir: &str) {
     let mut all = wv2_extension_dirs();
+    let before = all.len();
     all.retain(|d| !d.eq_ignore_ascii_case(dir));
-    save_wv2_extension_dirs(&all);
+    if all.len() != before {
+        save_wv2_extension_dirs(&all);
+    }
 }
 
 fn save_wv2_extension_dirs(all: &[String]) {
-    let body = all.iter().map(|s| hex(s)).collect::<Vec<_>>().join("\n");
+    let body = all
+        .iter()
+        .take(MAX_EXT_DIRS)
+        .map(|s| hex(s))
+        .collect::<Vec<_>>()
+        .join("\n");
     let _ = write_atomic(&wv2_ext_list_path(), body.as_bytes());
 }
 
 pub(crate) fn clean_extension_dir_list(dirs: Vec<String>) -> (Vec<String>, usize) {
     let before = dirs.len();
     let mut kept = Vec::new();
-    let mut seen_dirs = std::collections::HashSet::new();
-    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_dirs = HashSet::new();
+    let mut seen_names = HashSet::new();
     for d in dirs {
         let p = Path::new(&d);
         if !p.join("manifest.json").exists() {
@@ -596,6 +764,7 @@ pub struct Settings {
     pub discard_secs: u64,
     pub shield_allowlist: Vec<String>,
     pub compact_tabs: bool,
+    pub gpu_sandbox_oop: bool,
 }
 
 impl Default for Settings {
@@ -618,6 +787,7 @@ impl Default for Settings {
             discard_secs: 60,
             shield_allowlist: Vec::new(),
             compact_tabs: false,
+            gpu_sandbox_oop: false,
         }
     }
 }
@@ -661,7 +831,9 @@ fn parse_settings_str(raw: &str) -> Settings {
                 "realtime_compress" => s.realtime_compress = v.trim() != "0",
                 "google_account" => {
                     if let Some(dec) = unhex(v.trim()) {
-                        s.google_account = dec;
+                        if !has_control_bytes(&dec) {
+                            s.google_account = cap_utf8(&dec, MAX_TITLE_BYTES);
+                        }
                     }
                 }
                 "strip_tracking" => s.strip_tracking = v.trim() != "0",
@@ -679,6 +851,7 @@ fn parse_settings_str(raw: &str) -> Settings {
                 }
                 "shield_allowlist" => s.shield_allowlist = parse_allowlist(v),
                 "compact_tabs" => s.compact_tabs = v.trim() != "0",
+                "gpu_sandbox_oop" => s.gpu_sandbox_oop = v.trim() != "0",
                 _ => {}
             }
         }
@@ -695,7 +868,7 @@ fn serialize_settings(s: &Settings) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "dark_mode={}\naccent_color={}\nonboarded={}\nsearch_engine={}\nimages_enabled={}\nengine_policy={}\nadblock_enabled={}\nsleep_tabs_enabled={}\nrealtime_compress={}\ngoogle_account={}\nstrip_tracking={}\nhomograph_guard={}\nrestore_session={}\nsleep_secs={}\ndiscard_secs={}\nshield_allowlist={}\ncompact_tabs={}\n",
+        "dark_mode={}\naccent_color={}\nonboarded={}\nsearch_engine={}\nimages_enabled={}\nengine_policy={}\nadblock_enabled={}\nsleep_tabs_enabled={}\nrealtime_compress={}\ngoogle_account={}\nstrip_tracking={}\nhomograph_guard={}\nrestore_session={}\nsleep_secs={}\ndiscard_secs={}\nshield_allowlist={}\ncompact_tabs={}\ngpu_sandbox_oop={}\n",
         if s.dark_mode { 1 } else { 0 },
         s.accent_color % crate::theme::ACCENT_COUNT,
         if s.onboarded { 1 } else { 0 },
@@ -713,11 +886,12 @@ fn serialize_settings(s: &Settings) -> String {
         s.discard_secs.clamp(15, 1800),
         allowlist,
         if s.compact_tabs { 1 } else { 0 },
+        if s.gpu_sandbox_oop { 1 } else { 0 },
     )
 }
 
 pub fn load_settings() -> Settings {
-    let raw = std::fs::read_to_string(settings_path()).unwrap_or_default();
+    let raw = read_bounded(&settings_path(), MAX_SMALL_FILE_BYTES).unwrap_or_default();
     parse_settings_str(&raw)
 }
 
@@ -757,6 +931,7 @@ mod tests {
         assert_eq!(old.discard_secs, 60);
         assert!(old.shield_allowlist.is_empty());
         assert!(!old.compact_tabs);
+        assert!(!old.gpu_sandbox_oop);
 
         let mut custom = Settings::default();
         custom.strip_tracking = false;
@@ -765,6 +940,7 @@ mod tests {
         custom.sleep_secs = 6;
         custom.discard_secs = 45;
         custom.compact_tabs = true;
+        custom.gpu_sandbox_oop = true;
         custom.shield_allowlist = vec!["Example.COM".into(), "bad,host".into(), "news.org".into()];
         let parsed = parse_settings_str(&serialize_settings(&custom));
         assert!(!parsed.strip_tracking);
@@ -773,6 +949,7 @@ mod tests {
         assert_eq!(parsed.sleep_secs, 6);
         assert_eq!(parsed.discard_secs, 45);
         assert!(parsed.compact_tabs);
+        assert!(parsed.gpu_sandbox_oop);
         assert_eq!(parsed.shield_allowlist, vec!["example.com", "news.org"]);
     }
 
@@ -797,6 +974,7 @@ mod tests {
         let loaded_rl = load_reading_from(&rl_path);
         assert_eq!(loaded_rl.len(), 1);
         assert_eq!(loaded_rl[0].title, "Rust Book");
+        assert_eq!(count_valid_lines(&rl_path, MAX_LIST_FILE_BYTES, Some(1)), 1);
 
         let sess_path = dir.join("session.txt");
         let tabs = vec![
@@ -828,6 +1006,25 @@ mod tests {
         assert!(html.contains("A &amp; &lt;B&gt;"));
         assert!(html.contains("https://example.com/?x=1&amp;y=2"));
         assert!(!html.contains("javascript:"));
+
+        // Bookmarks: missing -> defaults; empty existing -> empty; corrupt -> defaults.
+        let bm_missing = dir.join("bm_missing.txt");
+        assert!(!load_bookmarks_from(&bm_missing).is_empty());
+        let bm_empty = dir.join("bm_empty.txt");
+        std::fs::write(&bm_empty, b"").unwrap();
+        assert!(load_bookmarks_from(&bm_empty).is_empty());
+        let bm_corrupt = dir.join("bm_corrupt.txt");
+        std::fs::write(&bm_corrupt, b"not_hex\t!!!").unwrap();
+        assert!(!load_bookmarks_from(&bm_corrupt).is_empty());
+
+        // Oversized file rejected by read_bounded without allocating.
+        let big = dir.join("big.txt");
+        std::fs::write(&big, vec![b'a'; 128]).unwrap();
+        assert!(read_bounded(&big, 64).is_none());
+
+        assert!(!is_http_url("javascript:alert(1)"));
+        assert!(!is_http_url("https://example.com/\r\nX"));
+        assert!(is_http_url("https://example.com/ok"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

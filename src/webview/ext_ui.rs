@@ -4,24 +4,22 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-    COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
-    COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
-    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-    COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS, COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2Controller,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    ICoreWebView2_18, ICoreWebView2Controller, ICoreWebView2Settings4,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
-    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, WebMessageReceivedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
+    ExecuteScriptCompletedHandler, LaunchingExternalUriSchemeEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    WebMessageReceivedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
-use windows_core::{HSTRING, PCWSTR, PWSTR};
+use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 use windows_sys::Win32::Foundation::{
     HWND as SYS_HWND, LPARAM, LRESULT, POINT, RECT as SYS_RECT, WPARAM,
 };
@@ -36,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
-use super::{WebViewManager, WvEvent};
+use super::{SlidingRateLimiter, WebViewManager, WvEvent};
 use crate::{extstore, net, security};
 
 const EXT_POPUP_CLASS: &[u16] = &[
@@ -111,9 +109,10 @@ fn is_allowed_ext_popup_nav(url: &str, allowed_origin: &str) -> bool {
         return true;
     }
     if low.starts_with("chrome-extension://") || low.starts_with("extension://") {
-        return allowed_origin.is_empty() || low.starts_with(allowed_origin);
+        // Fail closed when allowed_origin is empty.
+        return !allowed_origin.is_empty() && low.starts_with(allowed_origin);
     }
-    security::is_safe_webview_nav(url, true)
+    false
 }
 
 fn attach_tab_query_params(ext_url: &str, active_tab_info: (&str, &str)) -> String {
@@ -429,8 +428,22 @@ impl WebViewManager {
                 SetWindowTextW(self.ext_ui_hwnd, tw.as_ptr());
             }
 
+            if let Ok(settings) = wv.Settings() {
+                let _ = settings.SetAreHostObjectsAllowed(false);
+                let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                    let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                    let _ = s4.SetIsGeneralAutofillEnabled(false);
+                }
+            }
+
             let mut tok = 0i64;
             let origin_nav = self.ext_ui_origin.clone();
+            let tx_nav = self.tx.clone();
+            let nav_tab_lim = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(1),
+                1,
+            )));
             let _ = wv.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
@@ -444,6 +457,18 @@ impl WebViewManager {
                                 .unwrap_or_default();
                             if !is_allowed_ext_popup_nav(&target, &allowed) {
                                 let _ = args.SetCancel(true);
+                                let low = target.trim().to_ascii_lowercase();
+                                let rate_ok = nav_tab_lim
+                                    .lock()
+                                    .ok()
+                                    .is_none_or(|mut l| l.allow(Instant::now()));
+                                if rate_ok
+                                    && (low.starts_with("http://") || low.starts_with("https://"))
+                                    && security::is_safe_webview_nav(&target, true)
+                                {
+                                    let _ = tx_nav.send(WvEvent::NewTab(target));
+                                    crate::net::notify_ui();
+                                }
                             }
                         }
                     }
@@ -452,23 +477,15 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            let _ = wv.add_PermissionRequested(
-                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let _ = wv.add_FrameNavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
-                        let mut kind = Default::default();
-                        if args.PermissionKind(&mut kind).is_ok()
-                            && matches!(
-                                kind,
-                                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-                                    | COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS
-                                    | COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
-                                    | COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS
-                                    | COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES
-                                    | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
-                                    | COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT
-                            )
-                        {
-                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        let mut p = PWSTR::null();
+                        if args.Uri(&mut p).is_ok() {
+                            let target = take_pwstr(p);
+                            if !security::is_safe_webview_nav(&target, false) {
+                                let _ = args.SetCancel(true);
+                            }
                         }
                     }
                     Ok(())
@@ -476,9 +493,37 @@ impl WebViewManager {
                 &mut tok,
             );
 
+            // Unconditional deny on all permissions inside extension UI popups.
+            let _ = wv.add_PermissionRequested(
+                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            // Unconditional deny on external URI scheme launches from extension UI popups.
+            if let Ok(wv18) = wv.cast::<ICoreWebView2_18>() {
+                let _ = wv18.add_LaunchingExternalUriScheme(
+                    &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let _ = args.SetCancel(true);
+                        }
+                        Ok(())
+                    })),
+                    &mut tok,
+                );
+            }
+
             let tx_nw = self.tx.clone();
             let opts_nw = self.ext_ui_is_options.clone();
             let origin_nw = self.ext_ui_origin.clone();
+            let nw_tab_lim = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(1),
+                1,
+            )));
             let _ = wv.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(args) = args {
@@ -486,6 +531,8 @@ impl WebViewManager {
                         if args.Uri(&mut p).is_ok() {
                             let u = take_pwstr(p);
                             let _ = args.SetHandled(true);
+                            let mut ui = windows_core::BOOL(0);
+                            let user_init = args.IsUserInitiated(&mut ui).is_ok() && ui.as_bool();
                             let allowed = origin_nw
                                 .lock()
                                 .ok()
@@ -500,8 +547,13 @@ impl WebViewManager {
                                     let _ = s.Navigate(PCWSTR(hu.as_ptr()));
                                 }
                                 let _ = tx_nw.send(WvEvent::ExtUiResize { w: 780, h: 620 });
-                            } else if (u.starts_with("http://") || u.starts_with("https://"))
+                            } else if user_init
+                                && (u.starts_with("http://") || u.starts_with("https://"))
                                 && security::is_safe_webview_nav(&u, true)
+                                && nw_tab_lim
+                                    .lock()
+                                    .ok()
+                                    .is_none_or(|mut l| l.allow(Instant::now()))
                             {
                                 let _ = tx_nw.send(WvEvent::NewTab(u));
                             }
@@ -554,6 +606,14 @@ impl WebViewManager {
             let tx_msg = self.tx.clone();
             let hwnd_msg = self.ext_ui_hwnd_atomic.clone();
             let origin_msg = self.ext_ui_origin.clone();
+            let resize_lim = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(1),
+                5,
+            )));
+            let reload_lim = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(5),
+                2,
+            )));
             let _ = wv.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                     let src = sender
@@ -568,8 +628,9 @@ impl WebViewManager {
                         .ok()
                         .map(|g| g.clone())
                         .unwrap_or_default();
-                    if !(src.starts_with("chrome-extension://") || src.starts_with("extension://"))
-                        || (!allowed.is_empty() && !src.starts_with(&allowed))
+                    if allowed.is_empty()
+                        || !(src.starts_with("chrome-extension://") || src.starts_with("extension://"))
+                        || !src.starts_with(&allowed)
                     {
                         return Ok(());
                     }
@@ -578,23 +639,52 @@ impl WebViewManager {
                         if args.TryGetWebMessageAsString(&mut p).is_ok() {
                             let msg = take_pwstr(p);
                             if msg == "lumen_ext_reload_active" {
-                                let _ = tx_msg.send(WvEvent::ExtReloadActive);
+                                if reload_lim
+                                    .lock()
+                                    .ok()
+                                    .is_none_or(|mut l| l.allow(Instant::now()))
+                                {
+                                    let _ = tx_msg.send(WvEvent::ExtReloadActive);
+                                }
                             } else if msg == "lumen_ext_close" {
                                 let h = hwnd_msg.load(Ordering::Acquire) as SYS_HWND;
                                 if !h.is_null() && IsWindow(h) != 0 {
                                     ShowWindow(h, SW_HIDE);
                                 }
                             } else if let Some(sz) = msg.strip_prefix("lumen_ext_resize:") {
-                                if let Some((ws, hs)) = sz.split_once('x') {
-                                    if let (Ok(w), Ok(h)) =
-                                        (ws.trim().parse::<i32>(), hs.trim().parse::<i32>())
-                                    {
-                                        let _ = tx_msg.send(WvEvent::ExtUiResize { w, h });
+                                if resize_lim
+                                    .lock()
+                                    .ok()
+                                    .is_none_or(|mut l| l.allow(Instant::now()))
+                                {
+                                    if let Some((ws, hs)) = sz.split_once('x') {
+                                        if let (Ok(w), Ok(h)) =
+                                            (ws.trim().parse::<i32>(), hs.trim().parse::<i32>())
+                                        {
+                                            let _ = tx_msg.send(WvEvent::ExtUiResize { w, h });
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            let hwnd_pf = self.ext_ui_hwnd_atomic.clone();
+            let tx_pf = self.tx.clone();
+            let _ = wv.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                    let h = hwnd_pf.load(Ordering::Acquire) as SYS_HWND;
+                    if !h.is_null() && IsWindow(h) != 0 {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                    let _ = tx_pf.send(WvEvent::ExtensionError(
+                        "Extension UI process crashed and was hidden".into(),
+                    ));
+                    crate::net::notify_ui();
                     Ok(())
                 })),
                 &mut tok,
@@ -668,9 +758,13 @@ mod tests {
         assert_eq!(orig, "chrome-extension://abcdefghijklmnop/");
         assert!(is_allowed_ext_popup_nav("chrome-extension://abcdefghijklmnop/options.html", &orig));
         assert!(!is_allowed_ext_popup_nav("chrome-extension://otherext/popup.html", &orig));
+        // Empty allowed_origin must fail closed.
+        assert!(!is_allowed_ext_popup_nav("chrome-extension://abcdefghijklmnop/popup.html", ""));
+        assert!(!is_allowed_ext_popup_nav("extension://abcdefghijklmnop/popup.html", ""));
         assert!(!is_allowed_ext_popup_nav("file:///C:/Windows/win.ini", &orig));
         assert!(!is_allowed_ext_popup_nav("http://127.0.0.1:8080/", &orig));
+        assert!(!is_allowed_ext_popup_nav("https://example.com/", &orig));
         assert!(is_allowed_ext_popup_nav("about:blank", &orig));
-        assert!(is_allowed_ext_popup_nav("https://example.com/", &orig));
+        assert!(is_allowed_ext_popup_nav("about:blank", ""));
     }
 }

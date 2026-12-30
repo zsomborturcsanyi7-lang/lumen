@@ -1,9 +1,12 @@
 //! Application state (`Tab`, `State`, animations, font/extension caches, and metrics).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
+
+pub static JOB_LIMIT_HIT: AtomicBool = AtomicBool::new(false);
 
 use windows_sys::Win32::Foundation::HWND;
 
@@ -22,6 +25,7 @@ use crate::{security, webview::{WebViewManager, WvEvent}};
 pub fn skip_session() -> bool {
     matches!(std::env::var("LUMEN_SKIP_ONBOARD").as_deref(), Ok(v) if v != "0")
         || std::env::var("LUMEN_METRICS_FILE").is_ok()
+        || std::env::var("LUMEN_PRIVATE").is_ok()
 }
 
 pub struct Tab {
@@ -31,6 +35,7 @@ pub struct Tab {
     pub discarded: bool,
     pub playing_audio: bool,
     pub keep_awake: bool,
+    pub private: bool,
     pub pinned: bool,
     pub muted: bool,
     pub shield_paused: bool,
@@ -71,6 +76,7 @@ impl Tab {
             discarded: false,
             playing_audio: false,
             keep_awake: false,
+            private: false,
             pinned: false,
             muted: false,
             shield_paused: false,
@@ -215,7 +221,11 @@ pub struct State {
     pub deferred_warmup: Option<DeferredWarmup>,
     pub pending_extra_tabs: Vec<String>,
     pub favicons: HashMap<String, DecodedImage>,
+    pub favicons_order: VecDeque<String>,
     pub fav_pending: HashSet<String>,
+    pub private_mode: bool,
+    pub fullscreen_origin: Option<String>,
+    pub sec_prompt: Option<crate::ui::popups::SecPrompt>,
     pub size: (i32, i32),
     pub navs: u64,
     pub blocked: u64,
@@ -316,13 +326,26 @@ impl State {
     }
 
     pub fn record_history(&mut self, url: &str) {
-        if url == "about:blank" || url.starts_with("lumen://") || url.is_empty() {
+        self.record_history_for_tab(self.active, url);
+    }
+
+    pub fn record_history_for_tab(&mut self, idx: usize, url: &str) {
+        if self.private_mode
+            || self.tabs.get(idx).is_some_and(|t| t.private)
+            || url == "about:blank"
+            || url.starts_with("lumen://")
+            || url.is_empty()
+        {
             return;
         }
-        store::add_history(url);
+        let clean = security::strip_sensitive_query_params(url);
+        if clean.is_empty() {
+            return;
+        }
+        store::add_history(&clean);
         if self.history_loaded {
-            if self.history_cache.last().map(|s| s.as_str()) != Some(url) {
-                self.history_cache.push(url.to_string());
+            if self.history_cache.last().map(|s| s.as_str()) != Some(clean.as_str()) {
+                self.history_cache.push(clean);
                 if self.history_cache.len() > 1000 {
                     let drop_n = self.history_cache.len() - 1000;
                     self.history_cache.drain(..drop_n);
@@ -359,19 +382,39 @@ impl State {
         }
         let h = host_of(&u).trim().to_ascii_lowercase();
         let paused = self.is_host_shield_paused(&h);
+        let threat = security::is_known_threat_host(&h);
         let homo = self.settings.homograph_guard && security::is_suspicious_homograph(&h);
         let t = &mut self.tabs[tab_idx];
         t.shield_paused = paused;
-        if homo {
+        if threat {
+            t.security_warning = Some(format!("Flagged threat domain (offline DB): {h}"));
+        } else if homo {
             t.security_warning = Some(format!(
                 "Suspicious look-alike domain (IDN homograph): {h}"
             ));
         } else if t
             .security_warning
             .as_deref()
-            .is_some_and(|w| w.starts_with("Suspicious look-alike"))
+            .is_some_and(|w| {
+                w.starts_with("Suspicious look-alike")
+                    || w.starts_with("Flagged threat domain")
+            })
         {
             t.security_warning = None;
+        }
+    }
+
+    pub fn insert_favicon_lru(&mut self, host: String, img: DecodedImage) {
+        const MAX_FAVICONS: usize = 128;
+        if let Some(pos) = self.favicons_order.iter().position(|h| h == &host) {
+            self.favicons_order.remove(pos);
+        }
+        self.favicons_order.push_back(host.clone());
+        self.favicons.insert(host, img);
+        while self.favicons_order.len() > MAX_FAVICONS {
+            if let Some(old) = self.favicons_order.pop_front() {
+                self.favicons.remove(&old);
+            }
         }
     }
 
@@ -380,6 +423,7 @@ impl State {
             return;
         };
         let no_fav = std::env::var("LUMEN_NO_FAVICON").is_ok();
+        let on_blank = self.tabs.get(self.active).is_some_and(|t| t.is_new_tab());
         let cached_hosts: Vec<String> = self
             .bookmarks
             .iter()
@@ -400,8 +444,11 @@ impl State {
             let hist = store::history();
             let _ = w.hist_tx.send(hist);
             net::notify_ui();
-            if let Some(su) = w.search_pre_url {
-                net::preconnect(&su);
+            // Skip WinHTTP preconnect on idle about:blank (saves ~5 MB WS / ~1 MB PrivCommit DLL load).
+            if !on_blank {
+                if let Some(su) = w.search_pre_url {
+                    net::preconnect(&su);
+                }
             }
             let list = crate::import::detect_browsers();
             let _ = w.browser_tx.send(list);
@@ -428,12 +475,13 @@ impl State {
     }
 
     pub fn save_session_if_enabled(&self) {
-        if !self.settings.restore_session || skip_session() {
+        if !self.settings.restore_session || self.private_mode || skip_session() {
             return;
         }
         let items: Vec<(String, bool)> = self
             .tabs
             .iter()
+            .filter(|t| !t.private)
             .filter_map(|t| {
                 let u = if t.is_new_tab() {
                     "about:blank".to_string()
@@ -474,6 +522,7 @@ impl State {
             || self.bm_overflow_open
             || self.shield_popup_open
             || self.palette_open
+            || self.sec_prompt.is_some()
             || (self.url_focus
                 && !self.omni_suggestions.is_empty()
                 && (!self.tabs[self.active].is_new_tab() || !self.tabs[self.active].url.is_empty()))
@@ -487,6 +536,7 @@ impl State {
             || self.bm_overflow_open
             || self.shield_popup_open
             || self.palette_open
+            || self.sec_prompt.is_some()
             || self.context_menu.is_some()
     }
 
@@ -578,7 +628,11 @@ impl State {
             let tid = self.tabs[idx].id;
             let u = self.tabs[idx].url.clone();
             let b = self.wv_bounds();
-            self.wv.open_or_navigate(tid, &u, b);
+            if self.private_mode || self.tabs[idx].private {
+                self.wv.open_or_navigate_private(tid, &u, b);
+            } else {
+                self.wv.open_or_navigate(tid, &u, b);
+            }
         }
         let active_pro = if self.tabs[idx].engine == EngineMode::Pro {
             Some(self.tabs[idx].id)
@@ -593,8 +647,9 @@ impl State {
         let hist_cnt = if self.history_loaded {
             self.history_cache.len()
         } else {
-            store::history().len()
+            store::history_count()
         };
+        let dl_cnt = store::downloads_count();
         InternalStats {
             wv2_loaded_exts: &self.wv.loaded_extensions,
             adblock_hits: self.wv.adblock_count(),
@@ -615,9 +670,14 @@ impl State {
             homograph_blocked: self.homograph_blocked,
             blocked_navs: self.blocked,
             oom_recoveries: self.oom_recoveries,
-            reading_count: store::reading_list().len(),
+            reading_count: store::reading_count(),
             bookmarks_count: self.bookmarks.len(),
             history_count: hist_cnt,
+            gpu_sandbox_oop: self.settings.gpu_sandbox_oop,
+            threat_db_entries: security::threat_db_count(),
+            private_mode: self.private_mode
+                || self.tabs.get(self.active).is_some_and(|t| t.private),
+            downloads_count: dl_cnt,
         }
     }
 
@@ -671,7 +731,7 @@ impl State {
             self.theme.dark,
             self.closed_tabs.len(),
             t.doc.forms.len(),
-            store::downloads().len(),
+            store::downloads_count(),
             serde_string(eng),
             self.wv.is_booted(),
             self.wv.active_pro_count(),

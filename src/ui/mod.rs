@@ -895,51 +895,109 @@ pub unsafe fn draw_bitmap_fit(hdc: HDC, img: &DecodedImage, x: i32, y: i32, dw: 
     gfx::mark_gdi_dirty();
 }
 
+fn needs_full_backbuffer(s: &State) -> bool {
+    s.tabs[s.active].engine != EngineMode::Pro
+        || s.overlay_active()
+        || s.toast_active()
+        || s.fullscreen_origin.is_some()
+        || s.sec_prompt.is_some()
+}
+
+/// Drops or shrinks the persistent DIB backbuffer when minimized or while Pro WebView2 covers the body.
+pub fn release_backbuffer_if_idle(s: &mut State) {
+    if s.is_minimized {
+        s.backbuffer = None;
+        return;
+    }
+    if !needs_full_backbuffer(s) {
+        let th = s.top_h().max(1);
+        let w = s.size.0;
+        if let Some(bb) = s.backbuffer.as_mut() {
+            let _ = bb.shrink_if_idle(w, th);
+        }
+    }
+}
+
 pub unsafe fn paint_buffered(s: &mut State, screen_dc: HDC) {
+    if s.is_minimized {
+        release_backbuffer_if_idle(s);
+        return;
+    }
     let mut rect: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(s.hwnd, &mut rect) };
     if rect.right >= 320 && rect.bottom >= 240 {
         s.size = (rect.right, rect.bottom);
     }
     let (w, h) = s.size;
+    let chrome_only = !needs_full_backbuffer(s);
+    let target_h = if chrome_only { s.top_h().clamp(1, h.max(1)) } else { h };
     let need_alloc = match &s.backbuffer {
-        Some(bb) => bb.w != w || bb.h != h,
+        Some(bb) => bb.w != w || bb.h != target_h,
         None => true,
     };
     if need_alloc {
         if let Some(bb) = s.backbuffer.as_mut() {
-            if !bb.shrink_if_idle(w, h) {
-                s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, h) };
+            if !bb.shrink_if_idle(w, target_h) {
+                s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, target_h) };
             }
         } else {
-            s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, h) };
+            s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, target_h) };
         }
     }
     if let Some(bb) = s.backbuffer.take() {
         let mem_dc = bb.hdc;
         let mem_bits = bb.bits;
-        unsafe { gfx::begin_frame(mem_dc, mem_bits, w, h) };
-        unsafe { paint_content(s, mem_dc, w, h) };
+        unsafe { gfx::begin_frame(mem_dc, mem_bits, w, target_h) };
+        if chrome_only {
+            let dpi = s.dpi;
+            s.ensure_fonts();
+            unsafe {
+                SetBkMode(mem_dc, TRANSPARENT as i32);
+                let old_font = SelectObject(mem_dc, s.fonts_ref().ui as *mut c_void);
+                chrome::paint_chrome(s, mem_dc, w, dpi);
+                SelectObject(mem_dc, old_font);
+            }
+            s.paints += 1;
+        } else {
+            unsafe { paint_content(s, mem_dc, w, h) };
+        }
         gfx::end_frame();
-        unsafe { BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY) };
+        unsafe { BitBlt(screen_dc, 0, 0, w, target_h, mem_dc, 0, 0, SRCCOPY) };
         s.backbuffer = Some(bb);
         return;
     }
-    unsafe { paint_content(s, screen_dc, w, h) };
+    if chrome_only {
+        let dpi = s.dpi;
+        s.ensure_fonts();
+        unsafe {
+            SetBkMode(screen_dc, TRANSPARENT as i32);
+            let old_font = SelectObject(screen_dc, s.fonts_ref().ui as *mut c_void);
+            chrome::paint_chrome(s, screen_dc, w, dpi);
+            SelectObject(screen_dc, old_font);
+        }
+        s.paints += 1;
+    } else {
+        unsafe { paint_content(s, screen_dc, w, h) };
+    }
 }
 
 /// Repaints only `dirty` into the persistent backbuffer and blits strictly that region
 /// (fast path for blinking caret, loading progress bar, and localized hover updates).
 pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
+    if s.is_minimized {
+        return;
+    }
     let (w, h) = s.size;
+    let chrome_only = !needs_full_backbuffer(s);
+    let target_h = if chrome_only { s.top_h().clamp(1, h.max(1)) } else { h };
     let x0 = dirty.left.clamp(0, w);
-    let y0 = dirty.top.clamp(0, h);
+    let y0 = dirty.top.clamp(0, target_h);
     let x1 = dirty.right.clamp(0, w);
-    let y1 = dirty.bottom.clamp(0, h);
+    let y1 = dirty.bottom.clamp(0, target_h);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
-    let match_sz = matches!(&s.backbuffer, Some(bb) if bb.w == w && bb.h == h);
+    let match_sz = matches!(&s.backbuffer, Some(bb) if bb.w == w && bb.h == target_h);
     if !match_sz {
         unsafe { paint_buffered(s, screen_dc) };
         return;
@@ -949,7 +1007,7 @@ pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
         let mem_bits = bb.bits;
         let dpi = s.dpi;
         let top = s.top_h();
-        unsafe { gfx::begin_frame(mem_dc, mem_bits, w, h) };
+        unsafe { gfx::begin_frame(mem_dc, mem_bits, w, target_h) };
         unsafe {
             SetBkMode(mem_dc, TRANSPARENT as i32);
             s.ensure_fonts();
@@ -957,7 +1015,7 @@ pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
             if y0 < top {
                 chrome::paint_chrome(s, mem_dc, w, dpi);
             }
-            if y1 > top {
+            if !chrome_only && y1 > top {
                 fill_rect(
                     mem_dc,
                     &RECT { left: x0, top: y0.max(top), right: x1, bottom: y1 },
@@ -968,6 +1026,8 @@ pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
                         wizard::paint_onboarding(s, mem_dc, w, h);
                     } else if s.tabs[s.active].url == "lumen://ticket" {
                         wizard::paint_ticket(s, mem_dc, w, h);
+                    } else if s.tabs[s.active].url == "lumen://warning" {
+                        page::paint_warning(s, mem_dc, w, h);
                     } else if s.tabs[s.active].is_new_tab() {
                         page::paint_newtab(s, mem_dc, w, h);
                     } else if !s.tabs[s.active].doc.results.is_empty() {
@@ -978,7 +1038,9 @@ pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
                     page::paint_scrollbar(s, mem_dc, w, h);
                 }
             }
-            popups::paint_overlays(s, mem_dc, w, h);
+            if !chrome_only {
+                popups::paint_overlays(s, mem_dc, w, h);
+            }
             SelectObject(mem_dc, old_font);
         }
         gfx::end_frame();
@@ -1047,6 +1109,8 @@ unsafe fn paint_content(s: &mut State, hdc: HDC, w: i32, h: i32) {
             wizard::paint_onboarding(s, hdc, w, h);
         } else if s.tabs[s.active].url == "lumen://ticket" {
             wizard::paint_ticket(s, hdc, w, h);
+        } else if s.tabs[s.active].url == "lumen://warning" {
+            page::paint_warning(s, hdc, w, h);
         } else if s.tabs[s.active].is_new_tab() {
             page::paint_newtab(s, hdc, w, h);
         } else {

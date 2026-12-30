@@ -82,6 +82,11 @@ function Get-InstallSizeMb([string]$exePath) {
 
 function Get-TreeStats([int]$rootPid) {
     $all = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, ParentProcessId, WorkingSetSize
+    $privWsMap = @{}
+    try {
+        $perf = Get-CimInstance Win32_PerfRawData_PerfProc_Process -ErrorAction SilentlyContinue | Select-Object IDProcess, WorkingSetPrivate
+        foreach ($pf in $perf) { $privWsMap[[int]$pf.IDProcess] = [double]$pf.WorkingSetPrivate }
+    } catch {}
     $byParent = @{}
     $byPid = @{}
     foreach ($pr in $all) {
@@ -102,22 +107,28 @@ function Get-TreeStats([int]$rootPid) {
             }
         }
     }
-    $ws = 0.0; $priv = 0.0; $cpu = 0.0
+    $ws = 0.0; $privWs = 0.0; $priv = 0.0; $cpu = 0.0
     foreach ($pidVal in $visited) {
         $obj = $byPid[$pidVal]
         $ws += [double]$obj.WorkingSetSize
+        if ($privWsMap.ContainsKey($pidVal)) { $privWs += $privWsMap[$pidVal] }
         try {
             $gp = Get-Process -Id $pidVal -ErrorAction Stop
             $priv += [double]$gp.PrivateMemorySize64
             $cpu += $gp.TotalProcessorTime.TotalSeconds
         } catch {}
     }
+    $totMb = [Math]::Round($ws / 1MB, 1)
+    $pwsMb = [Math]::Round($privWs / 1MB, 1)
+    $shMb = [Math]::Round([Math]::Max(0.0, ($ws - $privWs) / 1MB), 1)
     return @{
-        Procs  = $visited.Count
-        WsMb   = [Math]::Round($ws / 1MB, 1)
-        PrivMb = [Math]::Round($priv / 1MB, 1)
-        CpuSec = [Math]::Round($cpu, 2)
-        Pids   = @($visited)
+        Procs    = $visited.Count
+        WsMb     = $totMb
+        PrivWsMb = $pwsMb
+        SharedMb = $shMb
+        PrivMb   = [Math]::Round($priv / 1MB, 1)
+        CpuSec   = [Math]::Round($cpu, 2)
+        Pids     = @($visited)
     }
 }
 
@@ -260,6 +271,8 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [stri
             LaunchMs  = $launchMs
             PeakWsMb  = $peakWs
             WsMb      = $end.WsMb
+            PrivWsMb  = $end.PrivWsMb
+            SharedMb  = $end.SharedMb
             PrivMb    = $end.PrivMb
             Procs     = $end.Procs
             CpuSec    = $end.CpuSec
@@ -312,20 +325,24 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
                 if (Test-Path $mfile) {
                     try {
                         $j = (Get-Content $mfile -Raw -ErrorAction Stop) | ConvertFrom-Json
+                        if ($null -ne $j.wv2_env_ready_ms) { $envReady = [int]$j.wv2_env_ready_ms }
+                        if ($null -ne $j.wv2_ctrl_ready_ms) { $ctrlReady = [int]$j.wv2_ctrl_ready_ms }
+                        if ($null -ne $j.wv2_nav_start_ms) { $navStart = [int]$j.wv2_nav_start_ms }
+                        if ($null -ne $j.wv2_nav_done_ms) { $navDone = [int]$j.wv2_nav_done_ms }
+                        if ($null -ne $j.wv2_ext_enabled) { $extEn = [bool]$j.wv2_ext_enabled }
                         if ($j.navs -ge 1 -and (-not $j.loading)) {
                             $wallMs = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
                             $navMs = [double]$j.last_fetch_ms
                             $eng = $j.engine
-                            if ($null -ne $j.wv2_env_ready_ms) { $envReady = [int]$j.wv2_env_ready_ms }
-                            if ($null -ne $j.wv2_ctrl_ready_ms) { $ctrlReady = [int]$j.wv2_ctrl_ready_ms }
-                            if ($null -ne $j.wv2_nav_start_ms) { $navStart = [int]$j.wv2_nav_start_ms }
-                            if ($null -ne $j.wv2_nav_done_ms) { $navDone = [int]$j.wv2_nav_done_ms }
-                            if ($null -ne $j.wv2_ext_enabled) { $extEn = [bool]$j.wv2_ext_enabled }
                             break
                         }
                     } catch {}
                 }
                 Start-Sleep -Milliseconds 20
+            }
+            if ($wallMs -lt 0 -and (Test-Path $mfile)) {
+                $rawDump = (Get-Content $mfile -Raw -ErrorAction SilentlyContinue) -replace '\r|\n',' '
+                Write-Output ("TIMEOUT_METRICS|$browser|$url|T=$trial|$rawDump")
             }
             return [PSCustomObject]@{
                 Browser = $browser
@@ -445,7 +462,7 @@ foreach ($site in $resSites) {
         foreach ($b in $browsers) {
             $r = Measure-ResourceRun $b.Name $b.Exe $site.Url $site.Extra $site.Label $site.Settle $b.IsLumen $t
             $resTrials += $r
-            Write-Output ("RES|$($r.Browser)|$($r.Case)|T=$t|LAUNCH=$($r.LaunchMs)|PEAK_WS=$($r.PeakWsMb)|WS=$($r.WsMb)|PRIV=$($r.PrivMb)|PROCS=$($r.Procs)|CPU_S=$($r.CpuSec)|DISK=$($r.DiskMb)")
+            Write-Output ("RES|$($r.Browser)|$($r.Case)|T=$t|LAUNCH=$($r.LaunchMs)|PEAK_WS=$($r.PeakWsMb)|WS=$($r.WsMb)|PRIV_WS=$($r.PrivWsMb)|SHARED=$($r.SharedMb)|PRIV=$($r.PrivMb)|PROCS=$($r.Procs)|CPU_S=$($r.CpuSec)|DISK=$($r.DiskMb)")
         }
     }
 }
@@ -480,6 +497,8 @@ foreach ($site in $resSites) {
             LaunchMed = Median @($sub.LaunchMs)
             PeakWsMed = Median @($sub.PeakWsMb)
             WsMed = Median @($sub.WsMb)
+            PrivWsMed = Median @($sub.PrivWsMb)
+            SharedMed = Median @($sub.SharedMb)
             WsMin = [Math]::Round(($sub.WsMb | Measure-Object -Minimum).Minimum, 1)
             WsMax = [Math]::Round(($sub.WsMb | Measure-Object -Maximum).Maximum, 1)
             PrivMed = Median @($sub.PrivMb)
@@ -488,7 +507,7 @@ foreach ($site in $resSites) {
             DiskMed = Median @($sub.DiskMb)
         }
         $resSummary += $obj
-        Write-Output ("SUM_RES|$($obj.Browser)|$($obj.Case)|LAUNCH_MED=$($obj.LaunchMed)|PEAK_WS_MED=$($obj.PeakWsMed)|WS_MED=$($obj.WsMed) ($($obj.WsMin)-$($obj.WsMax))|PRIV_MED=$($obj.PrivMed)|PROCS=$($obj.ProcsMed)|CPU_MED=$($obj.CpuMed)|DISK_MED=$($obj.DiskMed)")
+        Write-Output ("SUM_RES|$($obj.Browser)|$($obj.Case)|LAUNCH_MED=$($obj.LaunchMed)|PEAK_WS_MED=$($obj.PeakWsMed)|WS_MED=$($obj.WsMed) ($($obj.WsMin)-$($obj.WsMax))|PRIV_WS_MED=$($obj.PrivWsMed)|SHARED_MED=$($obj.SharedMed)|PRIV_MED=$($obj.PrivMed)|PROCS=$($obj.ProcsMed)|CPU_MED=$($obj.CpuMed)|DISK_MED=$($obj.DiskMed)")
     }
 }
 

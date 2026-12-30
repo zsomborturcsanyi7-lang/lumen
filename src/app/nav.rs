@@ -874,6 +874,73 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         }
         return true;
     }
+    if action == "action:switch_to_lite" {
+        let u = s.tabs[s.active].url.clone();
+        if u.starts_with("http://") || u.starts_with("https://") {
+            navigate_mode(s, &u, false, Some(EngineMode::Lite));
+            push_toast(s, "Switched tab to Lite mode", false);
+        }
+        return true;
+    }
+    if action == "action:new_private_tab" {
+        if s.tabs.len() >= MAX_TABS {
+            push_toast(s, "Maximum tab limit reached", true);
+            return true;
+        }
+        let id = s.next_tab_id;
+        s.next_tab_id += 1;
+        let idx = s.tabs.len();
+        let mut tab = Tab::new(id, "about:blank".into());
+        tab.private = true;
+        tab.url.clear();
+        tab.title = "Private Tab".into();
+        tab.status = "private (no history/session saved)".into();
+        s.tabs.push(tab);
+        s.active = idx;
+        focus_url_for_new_tab(s);
+        sync_tab_pill_anim(s);
+        push_toast(s, "Private tab opened", false);
+        return true;
+    }
+    if action == "action:toggle_gpu_sandbox" {
+        s.settings.gpu_sandbox_oop = !s.settings.gpu_sandbox_oop;
+        s.wv.set_gpu_sandbox_oop(s.settings.gpu_sandbox_oop);
+        store::save_settings(&s.settings);
+        push_toast(
+            s,
+            if s.settings.gpu_sandbox_oop {
+                "Hardened OOP GPU enabled — restart Lumen to apply"
+            } else {
+                "Ultra-Light In-Proc GPU enabled — restart Lumen to apply"
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:dismiss_prompt" {
+        s.sec_prompt = None;
+        s.sync_webview();
+        return true;
+    }
+    if action == "action:open_downloads" {
+        navigate(s, "lumen://downloads", true);
+        return true;
+    }
+    if action == "action:clear_downloads" {
+        store::clear_downloads();
+        push_toast(s, "Download history cleared", false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:warning_back" {
+        go_history(s, -1);
+        return true;
+    }
+    if action == "action:warning_home" {
+        navigate(s, "about:blank", true);
+        return true;
+    }
     if let Some(d) = action.strip_prefix("action:open_ext_ui:") {
         let dpi = s.dpi;
         let anchor = (s.size.0 - sc(150, dpi), top_h(dpi));
@@ -957,7 +1024,37 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         refresh_internal_if_needed(s);
         return true;
     }
-    if action == "action:clear_all_site_data" || action == "action:clear_cache" {
+    if action == "action:clear_all_site_data" {
+        cache::clear_all();
+        net::clear_cookies();
+        let _ = s.wv.clear_browsing_data_all();
+        s.clear_history_all();
+        store::clear_downloads();
+        store::clear_session();
+        s.closed_tabs.clear();
+        s.favicons.clear();
+        s.favicons_order.clear();
+        let fav_dir = crate::json::app_dir().join("favicons");
+        if fav_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&fav_dir);
+        }
+        for t in &mut s.tabs {
+            let keep = if t.is_new_tab() {
+                "about:blank".to_string()
+            } else {
+                t.url.clone()
+            };
+            t.hist.clear();
+            t.hist.push(keep);
+            t.hist_pos = 0;
+        }
+        s.prefetched.clear();
+        s.tabs[s.active].status = "all browsing data cleared".into();
+        push_toast(s, "All browsing data cleared", false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:clear_cache" {
         cache::clear_all();
         net::clear_cookies();
         let _ = s.wv.clear_browsing_cookies();
@@ -995,11 +1092,22 @@ pub fn refresh_internal_if_needed(s: &mut State) {
 }
 
 pub fn navigate(s: &mut State, input: &str, push: bool) {
-    navigate_full(s, input, push, true, None, None);
+    navigate_full(s, input, push, true, None, None, true);
+}
+
+pub fn navigate_from_web(s: &mut State, input: &str, push: bool) {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("action:") || lower.starts_with("lumen:") {
+        s.blocked += 1;
+        push_toast(s, "Blocked internal link from web page", true);
+        return;
+    }
+    navigate_full(s, trimmed, push, true, None, None, false);
 }
 
 pub fn navigate_mode(s: &mut State, input: &str, push: bool, forced: Option<EngineMode>) {
-    navigate_full(s, input, push, true, None, forced);
+    navigate_full(s, input, push, true, None, forced, true);
 }
 
 pub fn navigate_full(
@@ -1009,11 +1117,21 @@ pub fn navigate_full(
     allow_cache: bool,
     post_body: Option<String>,
     forced_mode: Option<EngineMode>,
+    allow_internal_actions: bool,
 ) {
-    if input.starts_with("action:") && handle_action(s, input) {
-        s.sync_webview();
-        unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
-        return;
+    if input.trim_start().len() >= 7
+        && input.trim_start()[..7].eq_ignore_ascii_case("action:")
+    {
+        if !allow_internal_actions {
+            s.blocked += 1;
+            push_toast(s, "Blocked privileged action from web content", true);
+            return;
+        }
+        if handle_action(s, input) {
+            s.sync_webview();
+            unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+            return;
+        }
     }
     s.close_overlays();
     s.omni_sel = None;
@@ -1123,8 +1241,31 @@ pub fn navigate_full(
             };
             let h_fav = host_of(&url);
             let h_clean = h_fav.trim().to_ascii_lowercase();
+            let threat_hit = security::is_known_threat_host(&h_clean);
             let homo_warn = s.settings.homograph_guard && security::is_suspicious_homograph(&h_clean);
             let shield_paused = s.is_host_shield_paused(&h_clean);
+
+            if threat_hit {
+                s.blocked += 1;
+                s.homograph_blocked += 1;
+                let doc = internal::build_internal("warning", &s.settings, &s.internal_stats());
+                let t = &mut s.tabs[s.active];
+                t.engine = EngineMode::Lite;
+                t.loading = false;
+                t.url = url.clone();
+                t.final_url = "lumen://warning".into();
+                t.title = "Security Warning".into();
+                t.status = format!("BLOCKED: flagged threat domain ({h_clean})");
+                t.security_warning = Some(format!(
+                    "Blocked known phishing/malware host: {h_clean}"
+                ));
+                t.doc = doc;
+                t.layout_done = false;
+                push_toast(s, format!("Blocked dangerous site: {h_clean}"), true);
+                s.sync_webview();
+                unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+                return;
+            }
 
             let use_pro = match forced_mode {
                 Some(EngineMode::Pro) => true,
@@ -1183,7 +1324,11 @@ pub fn navigate_full(
                     tab.lines.clear();
                     tab.images.clear();
                 }
-                s.wv.open_or_navigate(tab_id, &url, bounds);
+                if s.private_mode || s.tabs[idx].private {
+                    s.wv.open_or_navigate_private(tab_id, &url, bounds);
+                } else {
+                    s.wv.open_or_navigate(tab_id, &url, bounds);
+                }
                 s.sync_webview();
                 unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
                 return;
@@ -1275,9 +1420,12 @@ pub fn apply_page_response(s: &mut State, tab_id: u64, nav_gen: u64, resp: net::
 
     let clean = security::sanitize_html(&resp.body);
     let mut doc = html::parse(&clean);
-    if let Some(hits) = search::parse(&clean) {
-        doc.blocks.clear();
-        doc.results = hits;
+    let ddg_host = host_of(&resp.final_url).to_ascii_lowercase();
+    if ddg_host == "lite.duckduckgo.com" || ddg_host == "html.duckduckgo.com" {
+        if let Some(hits) = search::parse(&clean) {
+            doc.blocks.clear();
+            doc.results = hits;
+        }
     }
 
     if s.settings.engine_policy == 1
@@ -1464,7 +1612,7 @@ pub fn submit_form(s: &mut State, form_id: usize) {
     };
 
     if fdef.method == "POST" {
-        navigate_full(s, &target, true, false, Some(query), None);
+        navigate_full(s, &target, true, false, Some(query), None, false);
     } else {
         let sep = if target.contains('?') { '&' } else { '?' };
         let full = if query.is_empty() {
@@ -1472,7 +1620,7 @@ pub fn submit_form(s: &mut State, form_id: usize) {
         } else {
             format!("{target}{sep}{query}")
         };
-        navigate_full(s, &full, true, false, None, None);
+        navigate_full(s, &full, true, false, None, None, false);
     }
 }
 
@@ -1513,6 +1661,7 @@ pub fn go_history(s: &mut State, delta: isize) {
 }
 
 pub fn sync_tab_pill_anim(s: &mut State) {
+    s.fullscreen_origin = None;
     let tw = crate::ui::hit::tab_width(s.tabs.len(), s.size.0, s.dpi);
     let x = sc(44, s.dpi) + s.active as i32 * tw;
     s.anim.tab_pill_x.set_target(x as f32);
@@ -1778,18 +1927,50 @@ pub fn open_background_pro_tab(s: &mut State, url: &str) {
     s.wv.open_background_tab(id, &clean);
 }
 
+pub fn new_private_tab_with_url(s: &mut State, url: &str, switch: bool) {
+    if s.tabs.len() >= MAX_TABS {
+        return;
+    }
+    let id = s.next_tab_id;
+    s.next_tab_id += 1;
+    let idx = s.tabs.len();
+    let mut tab = Tab::new(id, "about:blank".into());
+    tab.private = true;
+    if url == "about:blank" {
+        tab.url.clear();
+        tab.title = "Private Tab".into();
+        tab.status = "private (no history/session saved)".into();
+    }
+    s.tabs.push(tab);
+    let prev = s.active;
+    s.active = idx;
+    s.url_focus = false;
+    if url != "about:blank" {
+        navigate(s, url, false);
+    }
+    if !switch {
+        s.active = prev;
+    } else if url == "about:blank" {
+        focus_url_for_new_tab(s);
+    }
+    sync_tab_pill_anim(s);
+    s.sync_webview();
+    unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+}
+
 pub fn close_tab(s: &mut State, idx: usize) {
     if s.tabs.len() <= 1 || idx >= s.tabs.len() {
         return;
     }
     let closed_id = s.tabs[idx].id;
+    let was_private = s.private_mode || s.tabs[idx].private;
     let closed_url = if s.tabs[idx].is_new_tab() {
         "about:blank".to_string()
     } else {
         s.tabs[idx].url.clone()
     };
     s.wv.close_tab(closed_id);
-    if closed_url != "about:blank" {
+    if !was_private && closed_url != "about:blank" {
         s.closed_tabs.push(closed_url);
         if s.closed_tabs.len() > 20 {
             s.closed_tabs.remove(0);
@@ -1829,7 +2010,7 @@ pub fn reload_tab(s: &mut State, idx: usize, hard: bool) {
     let u = tab.url.clone();
     if !(u.starts_with("http://") || u.starts_with("https://")) {
         if idx == s.active {
-            navigate_full(s, &u, false, false, None, None);
+            navigate_full(s, &u, false, false, None, None, true);
         }
         return;
     }
@@ -1904,7 +2085,7 @@ pub fn execute_menu_item(s: &mut State, idx: i32, hwnd: HWND) {
                 s.wv.reload(tid);
             } else {
                 let u = s.tabs[s.active].url.clone();
-                navigate_full(s, &u, false, false, None, None);
+                navigate_full(s, &u, false, false, None, None, true);
             }
         }
         2 => {
@@ -1958,6 +2139,9 @@ pub fn handle_shortcut(
     let url = s.tabs[s.active].url.clone();
     if ctrl {
         match vk {
+            0x4E if shift => {
+                handle_action(s, "action:new_private_tab");
+            }
             0x50 if shift => {
                 handle_action(s, "action:open_palette");
             }
@@ -2024,8 +2208,16 @@ pub fn handle_shortcut(
                 } else if s.find_active {
                     clipboard::copy_text(hwnd, &s.find_query);
                 } else if let Some(bi) = s.focused_form {
-                    if let Some(val) = s.tabs[s.active].form_values.get(&bi) {
-                        clipboard::copy_text(hwnd, val);
+                    let is_pw = s.tabs[s.active]
+                        .form_boxes
+                        .iter()
+                        .any(|f| f.block_idx == bi && f.kind == ControlKind::Password);
+                    if !is_pw {
+                        if let Some(val) = s.tabs[s.active].form_values.get(&bi) {
+                            clipboard::copy_text(hwnd, val);
+                        }
+                    } else {
+                        push_toast(s, "Copying password field is blocked", true);
                     }
                 } else {
                     let txt = selected_text(s);
@@ -2052,10 +2244,16 @@ pub fn handle_shortcut(
                     s.find_idx = 0;
                     s.find_matches = count_find(&s.tabs[s.active].lines, &s.find_query);
                 } else if let Some(bi) = s.focused_form {
-                    if let Some(val) = s.tabs[s.active].form_values.get_mut(&bi) {
-                        let copied = val.clone();
-                        val.clear();
-                        clipboard::copy_text(hwnd, &copied);
+                    let is_pw = s.tabs[s.active]
+                        .form_boxes
+                        .iter()
+                        .any(|f| f.block_idx == bi && f.kind == ControlKind::Password);
+                    if !is_pw {
+                        if let Some(val) = s.tabs[s.active].form_values.get_mut(&bi) {
+                            let copied = val.clone();
+                            val.clear();
+                            clipboard::copy_text(hwnd, &copied);
+                        }
                     }
                 }
             }
@@ -2069,16 +2267,18 @@ pub fn handle_shortcut(
                             s.url_selected_all = false;
                         }
                         let u = &mut s.tabs[s.active].url;
+                        let avail = 2048usize.saturating_sub(u.len());
+                        let cut = clamp_char_boundary(&clean, avail);
+                        let slice = &clean[..cut];
                         let cp = clamp_char_boundary(u, s.caret_pos);
-                        u.insert_str(cp, &clean);
-                        s.caret_pos = cp + clean.len();
+                        u.insert_str(cp, slice);
+                        s.caret_pos = cp + slice.len();
                         build_omnibox(s);
                     } else if let Some(bi) = s.focused_form {
-                        s.tabs[s.active]
-                            .form_values
-                            .entry(bi)
-                            .or_default()
-                            .push_str(&clean);
+                        let entry = s.tabs[s.active].form_values.entry(bi).or_default();
+                        let avail = 4096usize.saturating_sub(entry.len());
+                        let cut = clamp_char_boundary(&clean, avail);
+                        entry.push_str(&clean[..cut]);
                     } else if s.tabs[s.active].url == "lumen://ticket" {
                         match s.ticket.active_field {
                             0 if s.ticket.title.len() + clean.len() <= 120 => {
@@ -2254,7 +2454,7 @@ pub fn handle_shortcut(
                 let tid = s.tabs[s.active].id;
                 s.wv.reload(tid);
             } else {
-                navigate_full(s, &url, false, false, None, None);
+                navigate_full(s, &url, false, false, None, None, true);
             }
         }
         0x75 => {
@@ -2273,6 +2473,7 @@ pub fn handle_shortcut(
             s.url_focus = false;
             s.url_selected_all = false;
             s.focused_form = None;
+            s.sec_prompt = None;
             if s.tabs[s.active].is_new_tab() {
                 s.tabs[s.active].url.clear();
                 s.caret_pos = 0;

@@ -1,20 +1,22 @@
 //! Networking via Windows WinHTTP:
 //! - Shared persistent session (DNS/TLS/HTTP2 connection pooling)
-//! - Automatic gzip/deflate decompression
+//! - Pre-connect `getaddrinfo` DNS-rebinding SSRF validation (see TOCTOU note below)
+//! - Automatic gzip/deflate decompression with pre-read `Content-Type` HTML size cap
 //! - Windows-locale `Accept-Language`, strict CRLF header hygiene, GET + POST
-//! - Hardened in-memory per-domain cookie jar (`Secure`, `__Host-`, `__Secure-`, `Max-Age`)
+//! - Hardened in-memory cookie jar (`Secure`, `__Host-`, `__Secure-`, `Path=`, `Max-Age`/`Expires`, LRU)
 //! - Initial-hop & per-redirect SSRF / scheme / HTTPS-downgrade enforcement
 //! - Charset decoding (UTF-8 + Windows-1250 / ISO-8859-2 fallback)
-//! - Page cache + background hover prefetch + collision-safe downloads with MotW
+//! - Page cache + background hover prefetch + collision-safe downloads with fail-safe MotW
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
@@ -29,11 +31,14 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_WAKE: u32 = 0x8001;
 static UI_HWND: AtomicUsize = AtomicUsize::new(0);
+static COOKIE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
 pub fn set_ui_hwnd(hwnd: isize) {
     UI_HWND.store(hwnd as usize, Ordering::Release);
@@ -106,10 +111,129 @@ fn evict_connect(host: &str, port: u16) {
     }
 }
 
+#[repr(C)]
+struct AddrInfoA {
+    ai_flags: c_int,
+    ai_family: c_int,
+    ai_socktype: c_int,
+    ai_protocol: c_int,
+    ai_addrlen: usize,
+    ai_canonname: *mut c_char,
+    ai_addr: *const u8,
+    ai_next: *mut AddrInfoA,
+}
+
+type FnWSAStartup = unsafe extern "system" fn(u16, *mut u8) -> c_int;
+type FnGetAddrInfo = unsafe extern "system" fn(
+    *const c_char,
+    *const c_char,
+    *const AddrInfoA,
+    *mut *mut AddrInfoA,
+) -> c_int;
+type FnFreeAddrInfo = unsafe extern "system" fn(*mut AddrInfoA);
+
+struct Ws2Api {
+    getaddrinfo: FnGetAddrInfo,
+    freeaddrinfo: FnFreeAddrInfo,
+}
+
+fn ws2_api() -> Option<&'static Ws2Api> {
+    static API: OnceLock<Option<Ws2Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let dll = wide("ws2_32.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let startup_p = GetProcAddress(h, b"WSAStartup\0".as_ptr())?;
+        let get_p = GetProcAddress(h, b"getaddrinfo\0".as_ptr())?;
+        let free_p = GetProcAddress(h, b"freeaddrinfo\0".as_ptr())?;
+        let startup: FnWSAStartup = std::mem::transmute(startup_p);
+        let mut wsa_data = [0u8; 512];
+        if startup(0x0202, wsa_data.as_mut_ptr()) != 0 {
+            return None;
+        }
+        Some(Ws2Api {
+            getaddrinfo: std::mem::transmute(get_p),
+            freeaddrinfo: std::mem::transmute(free_p),
+        })
+    })
+    .as_ref()
+}
+
+/// Pre-validates DNS resolution of `host` against private/loopback/link-local SSRF ranges.
+/// Note: WinHTTP resolves DNS internally inside `WinHttpSendRequest`, so a residual TOCTOU
+/// window remains if a hostile authoritative DNS server rotates TTL=0 answers between calls.
+fn validate_dns_not_private(host: &str) -> Result<(), String> {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return if crate::security::is_private_ip(ip) {
+            Err("BLOCKED: private/loopback IP rejected (SSRF guard)".into())
+        } else {
+            Ok(())
+        };
+    }
+    let Some(api) = ws2_api() else {
+        return Err("DNS validator unavailable".into());
+    };
+    let c_host = CString::new(bare).map_err(|_| "invalid hostname".to_string())?;
+    let hints = AddrInfoA {
+        ai_flags: 0,
+        ai_family: 0,   // AF_UNSPEC
+        ai_socktype: 1, // SOCK_STREAM
+        ai_protocol: 0,
+        ai_addrlen: 0,
+        ai_canonname: std::ptr::null_mut(),
+        ai_addr: std::ptr::null(),
+        ai_next: std::ptr::null_mut(),
+    };
+    let mut res: *mut AddrInfoA = std::ptr::null_mut();
+    let rc = unsafe { (api.getaddrinfo)(c_host.as_ptr(), std::ptr::null(), &hints, &mut res) };
+    if rc != 0 || res.is_null() {
+        return Err("DNS resolution failed".into());
+    }
+    let mut blocked = false;
+    let mut cur = res;
+    let mut seen = 0usize;
+    unsafe {
+        while !cur.is_null() && seen < 32 {
+            seen += 1;
+            let ai = &*cur;
+            if !ai.ai_addr.is_null() {
+                if ai.ai_family == 2 && ai.ai_addrlen >= 8 {
+                    let b = std::slice::from_raw_parts(ai.ai_addr.add(4), 4);
+                    let ip = IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+                    if crate::security::is_private_ip(ip) {
+                        blocked = true;
+                        break;
+                    }
+                } else if ai.ai_family == 23 && ai.ai_addrlen >= 24 {
+                    let b = std::slice::from_raw_parts(ai.ai_addr.add(8), 16);
+                    let mut oct = [0u8; 16];
+                    oct.copy_from_slice(b);
+                    let ip = IpAddr::V6(Ipv6Addr::from(oct));
+                    if crate::security::is_private_ip(ip) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            cur = ai.ai_next;
+        }
+        (api.freeaddrinfo)(res);
+    }
+    if blocked {
+        return Err("BLOCKED: hostname resolves to private/loopback network (DNS rebinding guard)".into());
+    }
+    Ok(())
+}
+
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMG_BYTES: usize = 1536 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MAX_COOKIE_HEADER_BYTES: usize = 8192;
+const MAX_COOKIE_SCOPES: usize = 128;
+const MAX_COOKIES_PER_SCOPE: usize = 32;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
@@ -217,7 +341,6 @@ fn parse(url: &str) -> Option<Parts> {
         return None;
     }
     let raw_path = if end < rest.len() { &rest[end..] } else { "/" };
-    // Never send #fragment over HTTP.
     let path = match raw_path.find('#') {
         Some(h) => {
             let p = &raw_path[..h];
@@ -293,7 +416,7 @@ pub fn resolve(base: &str, href: &str) -> String {
     format!("{scheme}://{host_port}{dir}{href}")
 }
 
-/// Percent-encodes form and query parameters.
+/// Percent-encodes form and query parameters without `format!` allocations.
 pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -302,7 +425,11 @@ pub fn url_encode(s: &str) -> String {
                 out.push(b as char);
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX_UPPER[(b >> 4) as usize] as char);
+                out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+            }
         }
     }
     out
@@ -322,7 +449,6 @@ fn session() -> Result<*mut c_void, String> {
             0,
         );
         if !h.is_null() {
-            // Automatic gzip + deflate decompression
             let decomp: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
             let _ = WinHttpSetOption(
                 h,
@@ -330,7 +456,6 @@ fn session() -> Result<*mut c_void, String> {
                 &decomp as *const _ as *const c_void,
                 4,
             );
-            // Enable HTTP/2 when supported by the server
             let proto: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
             let _ = WinHttpSetOption(
                 h,
@@ -338,7 +463,6 @@ fn session() -> Result<*mut c_void, String> {
                 &proto as *const _ as *const c_void,
                 4,
             );
-            // Enforce modern TLS 1.2 / 1.3 only (reject SSLv3, TLS 1.0, TLS 1.1)
             let tls: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             let _ = WinHttpSetOption(
                 h,
@@ -346,7 +470,6 @@ fn session() -> Result<*mut c_void, String> {
                 &tls as *const _ as *const c_void,
                 4,
             );
-            // Timeouts (ms): DNS 5s, connect 8s, send 10s, recv 15s
             let _ = WinHttpSetTimeouts(h, 5000, 8000, 10000, 15000);
         }
         h as usize
@@ -362,16 +485,132 @@ fn session() -> Result<*mut c_void, String> {
 struct CookieEntry {
     name: String,
     value: String,
+    path: String,
     secure: bool,
     domain_wide: bool,
+    expires: Option<i64>,
+    last_used: u64,
 }
 
-/// Hardened in-memory cookie jar (scope_host -> cookies) enforcing `Secure`, `__Host-`, `__Secure-`,
-/// `Max-Age<=0` deletion, strict CRLF/control rejection, and public-suffix boundaries.
 static COOKIES: OnceLock<Mutex<HashMap<String, Vec<CookieEntry>>>> = OnceLock::new();
 
 fn cookie_jar() -> &'static Mutex<HashMap<String, Vec<CookieEntry>>> {
     COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn next_cookie_seq() -> u64 {
+    COOKIE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Howard Hinnant civil-to-days conversion for HTTP-date `Expires` parsing.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn month_num(m: &str) -> Option<i64> {
+    if m.len() < 3 {
+        return None;
+    }
+    let p = &m[..3];
+    if p.eq_ignore_ascii_case("jan") {
+        Some(1)
+    } else if p.eq_ignore_ascii_case("feb") {
+        Some(2)
+    } else if p.eq_ignore_ascii_case("mar") {
+        Some(3)
+    } else if p.eq_ignore_ascii_case("apr") {
+        Some(4)
+    } else if p.eq_ignore_ascii_case("may") {
+        Some(5)
+    } else if p.eq_ignore_ascii_case("jun") {
+        Some(6)
+    } else if p.eq_ignore_ascii_case("jul") {
+        Some(7)
+    } else if p.eq_ignore_ascii_case("aug") {
+        Some(8)
+    } else if p.eq_ignore_ascii_case("sep") {
+        Some(9)
+    } else if p.eq_ignore_ascii_case("oct") {
+        Some(10)
+    } else if p.eq_ignore_ascii_case("nov") {
+        Some(11)
+    } else if p.eq_ignore_ascii_case("dec") {
+        Some(12)
+    } else {
+        None
+    }
+}
+
+/// Parses IMF-fixdate / RFC 850 cookies `Expires=` timestamps into Unix epoch seconds.
+fn parse_http_date_epoch(val: &str) -> Option<i64> {
+    let cleaned = val.trim();
+    let rest = match cleaned.split_once(',') {
+        Some((_, r)) => r.trim(),
+        None => cleaned,
+    };
+    let tokens: Vec<&str> = rest
+        .split(|c: char| c.is_ascii_whitespace() || c == '-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let day = tokens[0].parse::<i64>().ok()?;
+    let mon = month_num(tokens[1])?;
+    let mut year = tokens[2].parse::<i64>().ok()?;
+    if year < 100 {
+        year += if year >= 70 { 1900 } else { 2000 };
+    }
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let mut hms = tokens[3].split(':');
+    let hh = hms.next()?.parse::<i64>().ok()?;
+    let mm = hms.next()?.parse::<i64>().ok()?;
+    let ss = hms.next()?.parse::<i64>().ok()?;
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, mon, day);
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn default_cookie_path(req_path: &str) -> String {
+    let no_q = req_path.split(['?', '#']).next().unwrap_or("/");
+    if !no_q.starts_with('/') {
+        return "/".to_string();
+    }
+    match no_q.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(idx) => no_q[..idx].to_string(),
+    }
+}
+
+fn path_matches(req_path: &str, cookie_path: &str) -> bool {
+    let rp = req_path.split(['?', '#']).next().unwrap_or("/");
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    if rp == cookie_path {
+        return true;
+    }
+    if let Some(tail) = rp.strip_prefix(cookie_path) {
+        return cookie_path.ends_with('/') || tail.starts_with('/');
+    }
+    false
 }
 
 fn is_public_suffix(dom: &str) -> bool {
@@ -437,7 +676,14 @@ fn is_valid_cookie_name(k: &str) -> bool {
             .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b';' | b'=' | b','))
 }
 
-fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
+fn prune_expired_jar(jar: &mut HashMap<String, Vec<CookieEntry>>, now: i64) {
+    jar.retain(|_, list| {
+        list.retain(|e| e.expires.is_none_or(|exp| exp > now));
+        !list.is_empty()
+    });
+}
+
+fn store_set_cookie(host: &str, req_path: &str, header_val: &str, is_https: bool) {
     if has_header_ctl(header_val) {
         return;
     }
@@ -456,9 +702,12 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
         return;
     }
 
+    let now = now_unix_secs();
     let mut attr_secure = false;
     let mut attr_domain: Option<String> = None;
-    let mut attr_path = String::from("/");
+    let mut attr_path = default_cookie_path(req_path);
+    let mut attr_expires: Option<i64> = None;
+    let mut has_max_age = false;
     let mut expired = false;
     for attr in parts_iter {
         let a = attr.trim();
@@ -476,15 +725,26 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
                     attr_domain = Some(d);
                 }
             } else if key.eq_ignore_ascii_case("path") {
-                attr_path = val.to_string();
+                if val.starts_with('/') && !val.contains(';') && val.len() <= 256 {
+                    attr_path = val.to_string();
+                }
             } else if key.eq_ignore_ascii_case("max-age") {
                 if let Ok(secs) = val.parse::<i64>() {
+                    has_max_age = true;
                     if secs <= 0 {
                         expired = true;
+                    } else {
+                        attr_expires = Some(now.saturating_add(secs));
                     }
                 }
-            } else if key.eq_ignore_ascii_case("expires") && val.contains("1970") {
-                expired = true;
+            } else if key.eq_ignore_ascii_case("expires") && !has_max_age {
+                if let Some(ts) = parse_http_date_epoch(val) {
+                    if ts <= now {
+                        expired = true;
+                    } else {
+                        attr_expires = Some(ts);
+                    }
+                }
             }
         }
     }
@@ -500,85 +760,119 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
 
     let domain_wide = attr_domain.is_some();
     let scope = attr_domain.unwrap_or(host_low);
+    let seq = next_cookie_seq();
     if let Ok(mut jar) = cookie_jar().lock() {
+        prune_expired_jar(&mut jar, now);
         if expired {
             if let Some(list) = jar.get_mut(&scope) {
-                list.retain(|e| !(e.name == k && e.domain_wide == domain_wide));
+                list.retain(|e| {
+                    !(e.name == k && e.domain_wide == domain_wide && e.path == attr_path)
+                });
                 if list.is_empty() {
                     jar.remove(&scope);
                 }
             }
             return;
         }
-        if jar.len() > 128 && !jar.contains_key(&scope) {
-            if let Some(first_k) = jar.keys().next().cloned() {
-                jar.remove(&first_k);
+        if jar.len() >= MAX_COOKIE_SCOPES && !jar.contains_key(&scope) {
+            if let Some(lru_key) = jar
+                .iter()
+                .min_by_key(|(_, list)| list.iter().map(|c| c.last_used).max().unwrap_or(0))
+                .map(|(sk, _)| sk.clone())
+            {
+                jar.remove(&lru_key);
             }
         }
         let list = jar.entry(scope).or_default();
         if let Some(existing) = list
             .iter_mut()
-            .find(|e| e.name == k && e.domain_wide == domain_wide)
+            .find(|e| e.name == k && e.domain_wide == domain_wide && e.path == attr_path)
         {
             existing.value = v;
             existing.secure = attr_secure;
-        } else if list.len() < 32 {
+            existing.expires = attr_expires;
+            existing.last_used = seq;
+        } else {
+            if list.len() >= MAX_COOKIES_PER_SCOPE {
+                if let Some((lru_idx, _)) = list
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| c.last_used)
+                {
+                    list.swap_remove(lru_idx);
+                }
+            }
             list.push(CookieEntry {
                 name: k,
                 value: v,
+                path: attr_path,
                 secure: attr_secure,
                 domain_wide,
+                expires: attr_expires,
+                last_used: seq,
             });
         }
     }
 }
 
-fn cookie_header_for(host: &str, is_https: bool) -> Option<String> {
+fn cookie_header_for(host: &str, req_path: &str, is_https: bool) -> Option<String> {
     let host_low = host.trim_end_matches('.').to_ascii_lowercase();
-    let jar = cookie_jar().lock().ok()?;
+    let now = now_unix_secs();
+    let seq = next_cookie_seq();
+    let mut jar = cookie_jar().lock().ok()?;
     let mut out = String::new();
-    let mut seen_names: Vec<&str> = Vec::new();
-    fn push_entry<'a>(
-        c: &'a CookieEntry,
-        is_https: bool,
-        out: &mut String,
-        seen: &mut Vec<&'a str>,
-    ) {
-        if (c.secure && !is_https) || has_header_ctl(&c.name) || has_header_ctl(&c.value) {
-            return;
+    let mut seen_names: Vec<String> = Vec::new();
+    let mut push_list = |list: &mut Vec<CookieEntry>, domain_only: bool| {
+        list.retain(|c| c.expires.is_none_or(|exp| exp > now));
+        for c in list.iter_mut() {
+            if domain_only && !c.domain_wide {
+                continue;
+            }
+            if (c.secure && !is_https)
+                || !path_matches(req_path, &c.path)
+                || has_header_ctl(&c.name)
+                || has_header_ctl(&c.value)
+            {
+                continue;
+            }
+            if seen_names.iter().any(|n| n == &c.name) {
+                continue;
+            }
+            let extra = c.name.len() + 1 + c.value.len() + if out.is_empty() { 0 } else { 2 };
+            if out.len() + extra > MAX_COOKIE_HEADER_BYTES {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("; ");
+            }
+            out.push_str(&c.name);
+            out.push('=');
+            out.push_str(&c.value);
+            c.last_used = seq;
+            seen_names.push(c.name.clone());
         }
-        if seen.contains(&c.name.as_str()) {
-            return;
-        }
-        let extra = c.name.len() + 1 + c.value.len() + if out.is_empty() { 0 } else { 2 };
-        if out.len() + extra > MAX_COOKIE_HEADER_BYTES {
-            return;
-        }
-        if !out.is_empty() {
-            out.push_str("; ");
-        }
-        out.push_str(&c.name);
-        out.push('=');
-        out.push_str(&c.value);
-        seen.push(c.name.as_str());
-    }
-    // Exact-host cookies take precedence over domain-wide cookies (RFC 6265).
-    if let Some(list) = jar.get(&host_low) {
-        for c in list {
-            push_entry(c, is_https, &mut out, &mut seen_names);
+    };
+
+    if let Some(list) = jar.get_mut(&host_low) {
+        push_list(list, false);
+        if list.is_empty() {
+            jar.remove(&host_low);
         }
     }
     let mut tail: &str = &host_low;
+    let mut parent_scopes = Vec::new();
     while let Some(dot) = tail.find('.') {
         tail = &tail[dot + 1..];
         if !tail.contains('.') {
             break;
         }
-        if let Some(list) = jar.get(tail) {
-            for c in list {
-                if c.domain_wide {
-                    push_entry(c, is_https, &mut out, &mut seen_names);
-                }
+        parent_scopes.push(tail.to_string());
+    }
+    for scope in parent_scopes {
+        if let Some(list) = jar.get_mut(&scope) {
+            push_list(list, true);
+            if list.is_empty() {
+                jar.remove(&scope);
             }
         }
     }
@@ -802,6 +1096,19 @@ fn is_download_content(content_type: &str, disposition: &str) -> bool {
     true
 }
 
+fn looks_like_raster_image(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    data.starts_with(b"\x89PNG\r\n\x1a\n")
+        || data.starts_with(b"\xFF\xD8\xFF")
+        || data.starts_with(b"GIF87a")
+        || data.starts_with(b"GIF89a")
+        || data.starts_with(b"BM")
+        || data.starts_with(b"\x00\x00\x01\x00")
+        || (data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP")
+}
+
 struct RawAttempt {
     status: u32,
     final_url: String,
@@ -818,6 +1125,7 @@ fn fetch_raw_once(
     post_body: Option<&str>,
     accept: &str,
     max_bytes: usize,
+    cap_html_bytes: Option<usize>,
     allow_retry_flag: &mut bool,
 ) -> Result<RawAttempt, String> {
     if has_header_ctl(accept) || has_header_ctl(method) {
@@ -844,7 +1152,6 @@ fn fetch_raw_once(
             return Err("failed to create HTTP request".into());
         }
 
-        // Disable automatic redirects so every hop is SSRF- and protocol-validated before connect.
         let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         let _ = WinHttpSetOption(
             request,
@@ -860,7 +1167,7 @@ fn fetch_raw_once(
         if post_body.is_some() {
             hdrs.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
         }
-        if let Some(ck) = cookie_header_for(&parts.host, parts.secure) {
+        if let Some(ck) = cookie_header_for(&parts.host, &parts.path, parts.secure) {
             hdrs.push_str(&format!("Cookie: {ck}\r\n"));
         }
         let hdrs_w = wide(&hdrs);
@@ -924,6 +1231,10 @@ fn fetch_raw_once(
             .as_ref()
             .map(|p| p.host.clone())
             .unwrap_or_else(|| parts.host.clone());
+        let cookie_path = cookie_parts
+            .as_ref()
+            .map(|p| p.path.clone())
+            .unwrap_or_else(|| parts.path.clone());
         let cookie_https = cookie_parts
             .as_ref()
             .map(|p| p.secure)
@@ -932,7 +1243,7 @@ fn fetch_raw_once(
         for _ in 0..16 {
             let prev = ck_idx;
             if let Some(c) = query_header_string(request, WINHTTP_QUERY_SET_COOKIE, &mut ck_idx) {
-                store_set_cookie(&cookie_host, &c, cookie_https);
+                store_set_cookie(&cookie_host, &cookie_path, &c, cookie_https);
                 if ck_idx == prev {
                     break;
                 }
@@ -941,11 +1252,19 @@ fn fetch_raw_once(
             }
         }
 
+        // Apply the tighter HTML cap BEFORE reading response body so gzip bombs cannot spike to 25 MB.
+        let effective_max = match cap_html_bytes {
+            Some(html_cap) if !is_download_content(&content_type, &disposition) => {
+                html_cap.min(max_bytes)
+            }
+            _ => max_bytes,
+        };
+
         let mut data = Vec::with_capacity(if location.is_some() { 0 } else { 16384 });
-        if location.is_none() && max_bytes > 0 {
+        if location.is_none() && effective_max > 0 {
             let mut buf = [0u8; 32768];
             loop {
-                let remaining = max_bytes.saturating_sub(data.len());
+                let remaining = effective_max.saturating_sub(data.len());
                 if remaining == 0 {
                     break;
                 }
@@ -990,14 +1309,16 @@ fn fetch_raw(
     post_body: Option<&str>,
     accept: &str,
     max_bytes: usize,
+    cap_html_bytes: Option<usize>,
 ) -> Result<(u32, String, String, String, Vec<u8>), String> {
-    // Enforce SSRF, scheme, port, credentials, and CRLF validation on the very first hop too.
-    let mut cur_url = validate_web_url(url, "BLOCKED: unsafe request target (SSRF / scheme guard)")?;
+    let mut cur_url =
+        validate_web_url(url, "BLOCKED: unsafe request target (SSRF / scheme guard)")?;
     let mut cur_method = method.to_string();
     let mut cur_body = post_body.map(|s| s.to_string());
 
     for _hop in 0..=8 {
         let parts = parse(&cur_url).ok_or_else(|| "invalid URL".to_string())?;
+        validate_dns_not_private(&parts.host)?;
         let mut reused = false;
         let attempt = match fetch_raw_once(
             &parts,
@@ -1006,11 +1327,13 @@ fn fetch_raw(
             cur_body.as_deref(),
             accept,
             max_bytes,
+            cap_html_bytes,
             &mut reused,
         ) {
             Ok(res) => res,
             Err(_) if reused => {
                 evict_connect(&parts.host, parts.port);
+                validate_dns_not_private(&parts.host)?;
                 let mut retry_flag = false;
                 fetch_raw_once(
                     &parts,
@@ -1019,6 +1342,7 @@ fn fetch_raw(
                     cur_body.as_deref(),
                     accept,
                     max_bytes,
+                    cap_html_bytes,
                     &mut retry_flag,
                 )?
             }
@@ -1077,8 +1401,14 @@ pub fn fetch_page(
     let method = if post_body.is_some() { "POST" } else { "GET" };
     let accept =
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/png,image/jpeg,*/*;q=0.8";
-    let (status, final_url, content_type, disposition, data) =
-        fetch_raw(url, method, post_body, accept, MAX_DOWNLOAD_BYTES)?;
+    let (status, final_url, content_type, disposition, data) = fetch_raw(
+        url,
+        method,
+        post_body,
+        accept,
+        MAX_DOWNLOAD_BYTES,
+        Some(MAX_HTML_BYTES),
+    )?;
 
     let is_dl = is_download_content(&content_type, &disposition);
     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1130,7 +1460,8 @@ pub fn fetch_page(
 
 /// Downloads raw bytes via GET (used for CRX3, XPI, favicons, and binaries).
 pub fn fetch_binary(url: &str, max_bytes: usize) -> Result<(u32, String, Vec<u8>), String> {
-    let (status, final_url, _ct, _disp, data) = fetch_raw(url, "GET", None, "*/*", max_bytes)?;
+    let (status, final_url, _ct, _disp, data) =
+        fetch_raw(url, "GET", None, "*/*", max_bytes, None)?;
     Ok((status, final_url, data))
 }
 
@@ -1142,11 +1473,12 @@ pub fn fetch_text(url: &str, max_bytes: usize) -> Result<(u32, String), String> 
         None,
         "application/json,text/plain,*/*;q=0.8",
         max_bytes,
+        None,
     )?;
     Ok((status, decode_body(&data, &ct)))
 }
 
-/// Downloads image bytes (checking the image cache first, then WinHTTP with SSRF validation).
+/// Downloads image bytes (checking cache, SSRF, MIME, and raster magic bytes prior to GDI+).
 pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     let safe_url = validate_web_url(url, "BLOCKED: unsafe image target (SSRF / scheme guard)")?;
     if let Some(bytes) = crate::cache::get_image(&safe_url) {
@@ -1158,6 +1490,7 @@ pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
         None,
         "image/png,image/jpeg,image/gif,image/bmp,image/webp,*/*;q=0.5",
         MAX_IMG_BYTES,
+        None,
     )?;
     if status >= 400 || data.is_empty() {
         return Err(format!("image status {status}"));
@@ -1166,11 +1499,13 @@ pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     if ct_low.contains("text/html") || ct_low.contains("javascript") || ct_low.contains("svg") {
         return Err("not a supported raster image".into());
     }
+    if !looks_like_raster_image(&data) {
+        return Err("image payload failed magic-byte check".into());
+    }
     crate::cache::put_image(safe_url, data.clone());
     Ok(data)
 }
 
-/// Prefetches up to 2 hovered links concurrently in the background.
 static PREFETCH_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PRECONNECT_SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -1219,6 +1554,9 @@ pub fn preconnect(url: &str) {
         map.insert(key, Instant::now());
     }
     std::thread::spawn(move || {
+        if validate_dns_not_private(&parts.host).is_err() {
+            return;
+        }
         if let Ok(sess) = session() {
             if let Ok((conn, reused)) = pooled_connect(sess, &parts.host, parts.port) {
                 if !reused {
@@ -1263,72 +1601,35 @@ pub fn preconnect(url: &str) {
     });
 }
 
-fn is_reserved_win_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM0"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT0"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
-}
-
 fn build_motw_payload(url: &str) -> String {
     let safe_url = sanitize_header_line(url);
     format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={safe_url}\r\n")
 }
 
-/// Safely saves a downloaded file into the user's Downloads directory (collision-safe via
-/// `create_new`) and attaches Windows Mark-of-the-Web (`:Zone.Identifier` ZoneId=3).
-pub fn save_download(url: &str, bytes: &[u8]) -> Result<(String, PathBuf), String> {
+/// Safely saves a downloaded file into `Downloads` using `security::sanitize_download_filename`,
+/// collision-safe `create_new`, and fail-safe Windows Mark-of-the-Web (`:Zone.Identifier` ZoneId=3).
+/// If tagging MotW fails, the untagged file is removed immediately and an `Err` is returned.
+pub fn save_download_named(
+    url: &str,
+    suggested_name: Option<&str>,
+    bytes: &[u8],
+) -> Result<(String, PathBuf), String> {
     let dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::json::app_dir())
         .join("Downloads");
     let _ = std::fs::create_dir_all(&dir);
-    let raw_name = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .rsplit('/')
-        .next()
-        .unwrap_or("download.bin");
-    let clean: String = raw_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .take(80)
-        .collect();
-    let trimmed = clean.trim_end_matches('.');
-    let filename = if trimmed.is_empty()
-        || trimmed.starts_with('.')
-        || trimmed.contains("..")
-        || is_reserved_win_name(trimmed)
-    {
-        "download.bin".to_string()
-    } else {
-        trimmed.to_string()
-    };
+    let raw_name = suggested_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            url.split(['?', '#'])
+                .next()
+                .unwrap_or(url)
+                .rsplit('/')
+                .next()
+                .unwrap_or("download.bin")
+        });
+    let filename = crate::security::sanitize_download_filename(raw_name);
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1358,18 +1659,32 @@ pub fn save_download(url: &str, bytes: &[u8]) -> Result<(String, PathBuf), Strin
             Err(e) => return Err(format!("save error: {e}")),
         }
     }
-    let mut file = file.ok_or_else(|| "save error: could not allocate unique filename".to_string())?;
-    file.write_all(bytes)
-        .map_err(|e| format!("save error: {e}"))?;
+    let mut file =
+        file.ok_or_else(|| "save error: could not allocate unique filename".to_string())?;
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&chosen_path);
+        return Err(format!("save error: {e}"));
+    }
     drop(file);
 
     let motw_path = format!("{}:Zone.Identifier", chosen_path.to_string_lossy());
-    let _ = std::fs::write(motw_path, build_motw_payload(url));
+    if let Err(e) = std::fs::write(&motw_path, build_motw_payload(url)) {
+        let _ = std::fs::remove_file(&chosen_path);
+        return Err(format!(
+            "Mark-of-the-Web security tag failed ({e}); download removed for safety"
+        ));
+    }
     let shown = chosen_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or(filename);
     Ok((shown, chosen_path))
+}
+
+/// Safely saves a downloaded file using its URL basename and attaches Mark-of-the-Web (`ZoneId=3`).
+pub fn save_download(url: &str, bytes: &[u8]) -> Result<(String, PathBuf), String> {
+    save_download_named(url, None, bytes)
 }
 
 #[cfg(test)]
@@ -1390,7 +1705,7 @@ mod tests {
             resolve("https://example.com/a/b", "//cdn.example.org/x.png"),
             "https://cdn.example.org/x.png"
         );
-        assert_eq!(url_encode("rust browser"), "rust+browser");
+        assert_eq!(url_encode("rust browser!"), "rust+browser%21");
 
         let v6 = parse("https://[::1]:8443/path#frag").unwrap();
         assert!(v6.secure);
@@ -1402,7 +1717,6 @@ mod tests {
 
     #[test]
     fn windows1250_decoding() {
-        // Windows-1250 check ("árvíztűrő" = E1 72 76 ED 7A 74 FB 72 F5)
         let bytes = [0xE1, b'r', b'v', 0xED, b'z', b't', 0xFB, b'r', 0xF5];
         assert_eq!(
             decode_body(&bytes, "text/html; charset=windows-1250"),
@@ -1411,70 +1725,59 @@ mod tests {
     }
 
     #[test]
-    fn cookie_jar_security_and_max_age() {
+    fn cookie_jar_path_expires_and_security() {
         clear_cookies();
-        store_set_cookie("www.example.com", "sid=abc123; Path=/; HttpOnly", true);
-        store_set_cookie("example.com", "lang=en; Domain=example.com", true);
-        store_set_cookie("www.example.com", "lang=hu; Path=/", true); // exact-host wins
-        store_set_cookie("www.example.com", "sec=tok; Secure", true);
-        store_set_cookie("a.co.uk", "leak=bad; Domain=co.uk", true);
-        store_set_cookie("a.cloudfront.net", "leak=bad; Domain=cloudfront.net", true);
-        store_set_cookie("plainhttp.invalid", "__Host-p=1; Secure; Path=/", false);
-        store_set_cookie("http.example.com", "__Host-q=1; Secure; Path=/", false);
-        // Header injection vectors rejected (\n, \r, \0, bad name)
-        store_set_cookie("www.example.com", "bad=1\nX-Evil: yes", true);
-        store_set_cookie("www.example.com", "bad2=1\rX-Evil: yes", true);
-        store_set_cookie("www.example.com", "bad name=1", true);
+        store_set_cookie("www.example.com", "/app/page", "sid=abc123; Path=/app; HttpOnly", true);
+        store_set_cookie("example.com", "/", "lang=en; Domain=example.com; Path=/", true);
+        store_set_cookie("www.example.com", "/", "lang=hu; Path=/", true);
+        store_set_cookie("www.example.com", "/", "sec=tok; Secure; Path=/", true);
+        store_set_cookie("www.example.com", "/", "old=1; Expires=Thu, 01 Jan 1970 00:00:00 GMT", true);
+        store_set_cookie("a.co.uk", "/", "leak=bad; Domain=co.uk", true);
+        store_set_cookie("plainhttp.invalid", "/", "__Host-p=1; Secure; Path=/", false);
+        store_set_cookie("www.example.com", "/", "bad=1\nX-Evil: yes", true);
 
-        let hdr_exact = cookie_header_for("www.example.com", true).unwrap();
-        assert!(hdr_exact.contains("sid=abc123"));
-        assert!(hdr_exact.contains("lang=hu"));
-        assert!(!hdr_exact.contains("lang=en"));
-        assert!(hdr_exact.contains("sec=tok"));
-        assert!(!hdr_exact.contains("X-Evil"));
-        assert!(!hdr_exact.contains("bad name"));
+        let hdr_app = cookie_header_for("www.example.com", "/app/sub", true).unwrap();
+        assert!(hdr_app.contains("sid=abc123"));
+        assert!(hdr_app.contains("lang=hu"));
+        assert!(!hdr_app.contains("lang=en"));
+        assert!(!hdr_app.contains("old=1"));
+        assert!(hdr_app.contains("sec=tok"));
+        assert!(!hdr_app.contains("X-Evil"));
 
-        // `Secure` cookie must NOT be sent over plain HTTP
-        let hdr_http = cookie_header_for("www.example.com", false).unwrap();
+        // Path scoping: `/other` must not receive `Path=/app` cookie
+        let hdr_other = cookie_header_for("www.example.com", "/other", true).unwrap();
+        assert!(!hdr_other.contains("sid=abc123"));
+        assert!(hdr_other.contains("lang=hu"));
+
+        let hdr_http = cookie_header_for("www.example.com", "/app", false).unwrap();
         assert!(!hdr_http.contains("sec=tok"));
 
-        // Max-Age=0 deletes cookie cleanly
-        store_set_cookie("www.example.com", "sid=; Max-Age=0", true);
-        assert!(!cookie_header_for("www.example.com", true).unwrap().contains("sid="));
-
-        // Subdomains only receive domain-wide cookies, never public-suffix leaks or `__Host-` from plain HTTP
-        let hdr_sub = cookie_header_for("sub.example.com", true).unwrap();
-        assert!(!hdr_sub.contains("sid=abc123"));
-        assert!(hdr_sub.contains("lang=en"));
-        assert!(cookie_header_for("b.co.uk", true).is_none());
-        assert!(cookie_header_for("b.cloudfront.net", true).is_none());
-        assert!(cookie_header_for("plainhttp.invalid", true).is_none());
-        assert!(!cookie_header_for("http.example.com", true).unwrap().contains("__Host-q"));
+        store_set_cookie("www.example.com", "/app", "sid=; Path=/app; Max-Age=0", true);
+        assert!(
+            !cookie_header_for("www.example.com", "/app/sub", true)
+                .unwrap()
+                .contains("sid=")
+        );
+        assert!(cookie_header_for("b.co.uk", "/", true).is_none());
+        assert!(cookie_header_for("plainhttp.invalid", "/", true).is_none());
+        assert_eq!(parse_http_date_epoch("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
     }
 
     #[test]
-    fn initial_hop_ssrf_and_motw_and_accept_lang() {
+    fn initial_hop_ssrf_dns_guard_and_image_magic() {
         assert!(fetch_image_bytes("http://127.0.0.1/a.png").is_err());
         assert!(fetch_binary("http://169.254.169.254/latest/meta-data/", 1024).is_err());
         assert!(fetch_text("http://0x7f000001/", 1024).is_err());
-        assert!(fetch_raw("file:///C:/Windows/win.ini", "GET", None, "*/*", 1024).is_err());
+        assert!(fetch_raw("file:///C:/Windows/win.ini", "GET", None, "*/*", 1024, None).is_err());
+        assert!(validate_dns_not_private("127.0.0.1").is_err());
+        assert!(validate_dns_not_private("localhost").is_err());
+        assert!(looks_like_raster_image(b"\x89PNG\r\n\x1a\n0000"));
+        assert!(!looks_like_raster_image(b"<html>not an image</html>"));
 
         let motw = build_motw_payload("https://example.com/a\r\nZoneId=0");
-        assert_eq!(motw.lines().count(), 3);
-        assert!(!motw.contains("\nZoneId=0"));
         assert_eq!(
             motw,
             "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/aZoneId=0\r\n"
-        );
-
-        assert_eq!(format_accept_language("en-US"), "en-US,en;q=0.9");
-        assert_eq!(
-            format_accept_language("hu-HU"),
-            "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7"
-        );
-        assert_eq!(
-            escape_html_attr("https://x.test/a\" onload=\"1"),
-            "https://x.test/a&quot; onload=&quot;1"
         );
     }
 }

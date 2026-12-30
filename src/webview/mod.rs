@@ -8,43 +8,56 @@
 mod ext_sync;
 mod ext_ui;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc::{Receiver, Sender, channel}};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-    COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_STATE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE,
+    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
-    COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS, COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_REASON,
-    COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY, COREWEBVIEW2_PROCESS_KIND,
-    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_GPU,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+    COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION,
+    COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_REASON, COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY,
+    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_GPU,
     COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER,
     COREWEBVIEW2_PROCESS_KIND_UTILITY, COREWEBVIEW2_SCROLLBAR_STYLE_FLUENT_OVERLAY,
+    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, COREWEBVIEW2_WEB_ERROR_STATUS,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, CreateCoreWebView2EnvironmentWithOptions,
     ICoreWebView2, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
-    ICoreWebView2Environment13, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2ProcessFailedEventArgs2, ICoreWebView2Settings4,
+    ICoreWebView2_10, ICoreWebView2_13, ICoreWebView2_14, ICoreWebView2_18, ICoreWebView2_19,
+    ICoreWebView2_26, ICoreWebView2_27, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Environment13,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2ProcessFailedEventArgs2, ICoreWebView2Profile2,
+    ICoreWebView2Settings4,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    GetCookiesCompletedHandler, GetProcessExtendedInfosCompletedHandler,
-    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ClearBrowsingDataCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, GetCookiesCompletedHandler,
+    GetProcessExtendedInfosCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+    LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SaveFileSecurityCheckStartingEventHandler, ScreenCaptureStartingEventHandler,
+    ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -118,40 +131,235 @@ impl AdblockMode {
     }
 }
 
-fn sanitize_extra_args(raw: &str) -> String {
-    let mut kept = Vec::new();
-    let mut total_len = 0usize;
-    for tok in raw.split_whitespace() {
-        let low = tok.to_ascii_lowercase();
-        // Block any flag that weakens Site Isolation, sandboxing, TLS, or web security.
-        if low.contains("disable-site-isolation")
-            || low.contains("siteisolation")
-            || low.contains("strictoriginisolation")
-            || low.contains("isolate-origins")
-            || low.contains("site-per-process=0")
-            || low.contains("disable-features")
-            || low.contains("no-sandbox")
-            || low.contains("disable-sandbox")
-            || low.contains("single-process")
-            || low.contains("disable-web-security")
-            || low.contains("disable-gpu-sandbox")
-            || low.contains("ignore-certificate-errors")
-            || low.contains("allow-running-insecure-content")
-            || tok.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            continue;
+pub(super) struct SlidingRateLimiter {
+    times: VecDeque<Instant>,
+    window: Duration,
+    max: usize,
+}
+
+impl SlidingRateLimiter {
+    pub(super) fn new(window: Duration, max: usize) -> Self {
+        Self {
+            times: VecDeque::with_capacity(max),
+            window,
+            max,
         }
-        let add = tok.len() + if kept.is_empty() { 0 } else { 1 };
-        if total_len + add > 512 {
+    }
+
+    pub(super) fn allow(&mut self, now: Instant) -> bool {
+        while let Some(&front) = self.times.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                self.times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.times.len() >= self.max {
+            return false;
+        }
+        self.times.push_back(now);
+        true
+    }
+}
+
+fn origin_of_url(url: &str) -> String {
+    let t = url.trim();
+    if let Some(pos) = t.find("://") {
+        let after = &t[pos + 3..];
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let auth = &after[..end];
+        if !auth.is_empty() {
+            return format!("{}{}", &t[..pos + 3].to_ascii_lowercase(), auth);
+        }
+    }
+    adblock::host_from_url(t).unwrap_or_default()
+}
+
+fn sanitize_prompt_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    for ch in raw.chars() {
+        if out.chars().count() >= max_chars {
+            out.push('…');
             break;
         }
-        total_len += add;
-        kept.push(tok);
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control()
+            && !matches!(
+                ch,
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+            )
+        {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn permission_kind_label(kind: COREWEBVIEW2_PERMISSION_KIND) -> Option<&'static str> {
+    match kind {
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA => Some("camera"),
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Some("microphone"),
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Some("location"),
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Some("notifications"),
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Some("clipboard"),
+        COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => Some("fonts"),
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => Some("files"),
+        COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => Some("sensors"),
+        COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES => Some("midi"),
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => Some("multi-download"),
+        COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => Some("window"),
+        COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION => Some("permission"),
+        _ => None,
+    }
+}
+
+fn write_motw_for_path(path: &str, source_url: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let clean_url: String = source_url
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .take(2048)
+        .collect();
+    let payload = format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={clean_url}\r\n");
+    let ads = format!("{path}:Zone.Identifier");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&ads)
+        .and_then(|mut f| f.write_all(payload.as_bytes()))
+        .is_ok()
+}
+
+fn safe_downloads_target(clean_name: &str) -> PathBuf {
+    let dir = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::json::app_dir)
+        .join("Downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    let candidate = dir.join(clean_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match clean_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
+        _ => (clean_name, String::new()),
+    };
+    for idx in 1..=999u32 {
+        let p = dir.join(format!("{stem} ({idx}){ext}"));
+        if !p.exists() {
+            return p;
+        }
+    }
+    dir.join(format!("{stem}_{}{ext}", std::process::id()))
+}
+
+fn parse_numeric_arg(tok: &str, prefix: &str, min: u64, max: u64) -> Option<String> {
+    let val = tok.strip_prefix(prefix)?;
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = val.parse::<u64>().ok()?;
+    if (min..=max).contains(&n) {
+        Some(format!("{prefix}{n}"))
+    } else {
+        None
+    }
+}
+
+fn parse_safe_js_flags(raw: &str) -> Option<String> {
+    let inner = raw
+        .trim_matches('"')
+        .trim_matches('\'');
+    let mut safe = Vec::new();
+    for part in inner.split_whitespace() {
+        if part == "--optimize-for-size" || part == "--memory-reducer" {
+            safe.push(part.to_string());
+        } else if let Some(v) = parse_numeric_arg(part, "--max-old-space-size=", 64, 2048) {
+            safe.push(v);
+        }
+    }
+    if safe.is_empty() {
+        None
+    } else {
+        Some(format!("--js-flags=\"{}\"", safe.join(" ")))
+    }
+}
+
+/// Strict allowlist sanitizer for `LUMEN_WV2_EXTRA_ARGS`: rejects any unknown flag,
+/// control character, or security/isolation-weakening switch.
+fn sanitize_extra_args(raw: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    let mut total_len = 0usize;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match in_quote {
+                Some(q) if b == q => in_quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => in_quote = Some(b),
+                None if b.is_ascii_whitespace() => break,
+                None => {}
+            }
+            i += 1;
+        }
+        let tok = &raw[start..i];
+        if tok.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        let accepted = match tok {
+            "--enable-zero-copy"
+            | "--disable-gpu-shader-disk-cache"
+            | "--disable-gpu-memory-buffer-video-frames"
+            | "--enable-low-end-device-mode"
+            | "--disable-speech-api"
+            | "--disable-print-preview"
+            | "--disable-notifications"
+            | "--in-process-gpu"
+            | "--disable-gpu" => Some(tok.to_string()),
+            _ => parse_numeric_arg(tok, "--renderer-process-limit=", 1, 8)
+                .or_else(|| parse_numeric_arg(tok, "--num-raster-threads=", 1, 4))
+                .or_else(|| parse_numeric_arg(tok, "--max-decoded-image-size-mb=", 4, 64))
+                .or_else(|| parse_numeric_arg(tok, "--force-gpu-mem-discardable-limit-mb=", 8, 128))
+                .or_else(|| parse_numeric_arg(tok, "--disk-cache-size=", 0, 268_435_456))
+                .or_else(|| parse_numeric_arg(tok, "--media-cache-size=", 0, 134_217_728))
+                .or_else(|| {
+                    tok.strip_prefix("--js-flags=")
+                        .and_then(parse_safe_js_flags)
+                }),
+        };
+        if let Some(clean) = accepted {
+            let add = clean.len() + if kept.is_empty() { 0 } else { 1 };
+            if total_len + add > 512 {
+                break;
+            }
+            total_len += add;
+            kept.push(clean);
+        }
     }
     kept.join(" ")
 }
 
-fn build_browser_args_for_preset(preset: Wv2Preset, renderer_limit: u32, extra_raw: &str) -> String {
+fn build_browser_args_for_preset(
+    preset: Wv2Preset,
+    renderer_limit: u32,
+    extra_raw: &str,
+    gpu_sandbox_oop: bool,
+    v8_cap_mb: Option<u32>,
+) -> String {
     const COMMON_DISABLE_FEATURES: &str = "BackForwardCache,SpareRendererForSitePerProcess,PreloadMediaEngagementData,OptimizationHints,TranslateUI,MediaRouter,AutofillServerCommunication,PrivacySandboxSettings4,InterestFeedContentSuggestions,DialMediaRouteProvider,msEdgeSidebarV2,msImplicitSignIn,msUndersideButton,msPdfOOUI,msWebOOUI";
     const COMMON_TAIL: &str = "\
         --disable-background-networking \
@@ -166,6 +374,18 @@ fn build_browser_args_for_preset(preset: Wv2Preset, renderer_limit: u32, extra_r
         --no-pings \
         --no-first-run \
         --no-service-autorun";
+
+    let gpu_flag = if !gpu_sandbox_oop
+        && matches!(preset, Wv2Preset::InprocGpu | Wv2Preset::HybridFast)
+    {
+        " --in-process-gpu"
+    } else {
+        ""
+    };
+    let hybrid_js = match v8_cap_mb.filter(|&n| (64..=1024).contains(&n)) {
+        Some(cap) => format!("--js-flags=\"--optimize-for-size --memory-reducer --max-old-space-size={cap}\""),
+        None => "--js-flags=\"--memory-reducer\"".to_string(),
+    };
 
     let mut args = match preset {
         Wv2Preset::Base => format!(
@@ -214,8 +434,7 @@ fn build_browser_args_for_preset(preset: Wv2Preset, renderer_limit: u32, extra_r
              {COMMON_TAIL}"
         ),
         Wv2Preset::InprocGpu => format!(
-            "--site-per-process \
-             --in-process-gpu \
+            "--site-per-process{gpu_flag} \
              --renderer-process-limit={renderer_limit} \
              --js-flags=\"--memory-reducer\" \
              --max-decoded-image-size-mb=32 \
@@ -228,10 +447,9 @@ fn build_browser_args_for_preset(preset: Wv2Preset, renderer_limit: u32, extra_r
              {COMMON_TAIL}"
         ),
         Wv2Preset::HybridFast => format!(
-            "--site-per-process \
-             --in-process-gpu \
+            "--site-per-process{gpu_flag} \
              --renderer-process-limit=2 \
-             --js-flags=\"--memory-reducer\" \
+             {hybrid_js} \
              --max-decoded-image-size-mb=20 \
              --force-gpu-mem-discardable-limit-mb=32 \
              --num-raster-threads=2 \
@@ -274,6 +492,14 @@ pub enum WvEvent {
         loading: bool,
     },
     NewTab(String),
+    NewTabFrom {
+        url: String,
+        private: bool,
+    },
+    ThreatBlocked {
+        tab_id: u64,
+        uri: String,
+    },
     AudioChanged {
         tab_id: u64,
         playing: bool,
@@ -314,6 +540,56 @@ pub enum WvEvent {
         tab_id: u64,
         out_of_memory: bool,
         browser_exited: bool,
+    },
+    ExternalUri {
+        tab_id: u64,
+        uri: String,
+        origin: String,
+        #[allow(dead_code)]
+        user_initiated: bool,
+    },
+    TlsError {
+        tab_id: u64,
+        uri: String,
+        status: i32,
+    },
+    PermissionBlocked {
+        tab_id: u64,
+        origin: String,
+        kind: String,
+    },
+    DownloadBlocked {
+        tab_id: u64,
+        #[allow(dead_code)]
+        uri: String,
+        filename: String,
+        reason: String,
+    },
+    FullscreenChanged {
+        #[allow(dead_code)]
+        tab_id: u64,
+        origin: String,
+        active: bool,
+    },
+    ScriptDialogBlocked {
+        tab_id: u64,
+        uri: String,
+        #[allow(dead_code)]
+        message: String,
+    },
+    BasicAuthBlocked {
+        tab_id: u64,
+        uri: String,
+    },
+    ScreenCaptureBlocked {
+        tab_id: u64,
+        origin: String,
+    },
+    PopupBlocked {
+        tab_id: u64,
+        #[allow(dead_code)]
+        uri: String,
+        reason: String,
     },
 }
 
@@ -588,6 +864,7 @@ pub(super) struct WvTab {
     playing_audio: bool,
     keep_awake: bool,
     muted: bool,
+    private: bool,
     hidden_since: Option<Instant>,
     page_host: Arc<RwLock<String>>,
     adblock_token: Mutex<Option<i64>>,
@@ -602,7 +879,8 @@ pub struct WebViewManager {
     pub(super) staged_rx: Receiver<Vec<(String, String)>>,
     pub(super) env: Option<ICoreWebView2Environment>,
     env_creating: bool,
-    pending: Vec<(u64, String, bool)>,
+    pending: Vec<(u64, String, bool, bool)>,
+    pending_private: HashSet<u64>,
     pub(super) tabs: HashMap<u64, WvTab>,
     standby: Option<(ICoreWebView2Controller, ICoreWebView2)>,
     standby_creating: bool,
@@ -611,6 +889,7 @@ pub struct WebViewManager {
     active_tab: Option<u64>,
     pub(super) extensions_booted: bool,
     extensions_enabled_in_env: bool,
+    gpu_sandbox_oop: bool,
     preset: Wv2Preset,
     adblock_mode: AdblockMode,
     boot_origin: Instant,
@@ -666,6 +945,7 @@ impl WebViewManager {
             env: None,
             env_creating: false,
             pending: Vec::new(),
+            pending_private: HashSet::new(),
             tabs: HashMap::new(),
             standby: None,
             standby_creating: false,
@@ -679,6 +959,7 @@ impl WebViewManager {
             active_tab: None,
             extensions_booted: false,
             extensions_enabled_in_env: false,
+            gpu_sandbox_oop: false,
             preset,
             adblock_mode,
             boot_origin: Instant::now(),
@@ -719,11 +1000,28 @@ impl WebViewManager {
         if !self.parent.0.is_null() {
             if let Some(env) = self.env.clone() {
                 let queued = std::mem::take(&mut self.pending);
-                for (tid, url, _activate) in queued {
-                    self.spawn_controller(&env, tid, url);
+                for (tid, url, _activate, private) in queued {
+                    self.spawn_controller(&env, tid, url, private);
                 }
             }
         }
+    }
+
+    /// Configures OOP GPU sandboxing for the next `ensure_env()` call (default `false` per `#80`).
+    #[allow(dead_code)]
+    pub fn set_gpu_sandbox_oop(&mut self, oop: bool) {
+        self.gpu_sandbox_oop = oop;
+    }
+
+    #[allow(dead_code)]
+    pub fn gpu_sandbox_oop(&self) -> bool {
+        self.gpu_sandbox_oop
+    }
+
+    #[allow(dead_code)]
+    pub fn is_tab_private(&self, tab_id: u64) -> bool {
+        self.tabs.get(&tab_id).is_some_and(|t| t.private)
+            || self.pending_private.contains(&tab_id)
     }
 
     pub fn extensions_enabled_in_env(&self) -> bool {
@@ -813,7 +1111,9 @@ impl WebViewManager {
                             && pid > 0
                             && info.Kind(&mut kind).is_ok()
                         {
-                            next.push((pid as u32, map_wv2_process_kind(kind)));
+                            let upid = pid as u32;
+                            let _ = memopt::assign_child_to_job(upid);
+                            next.push((upid, map_wv2_process_kind(kind)));
                         }
                     }
                     if let Ok(mut g) = cache.lock() {
@@ -940,6 +1240,40 @@ impl WebViewManager {
         }
     }
 
+    /// Clears all browsing data (cookies, cache, storage, history) via `ICoreWebView2Profile2::ClearBrowsingDataAll`.
+    /// When no Pro tab is live, persists a pending-wipe marker executed on next `ensure_env()`
+    /// (and removes `wv2_profile` immediately if the WebView2 environment is not booted).
+    #[allow(dead_code)]
+    pub fn clear_browsing_data_all(&self) -> bool {
+        if let Some(t) = self.tabs.values().next() {
+            unsafe {
+                if let Ok(wv13) = t.webview.cast::<ICoreWebView2_13>() {
+                    if let Ok(prof) = wv13.Profile() {
+                        if let Ok(prof2) = prof.cast::<ICoreWebView2Profile2>() {
+                            let h = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+                            if prof2.ClearBrowsingDataAll(&h).is_ok() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            let c = self.clear_browsing_cookies();
+            let k = self.clear_browsing_cache();
+            if c || k {
+                return true;
+            }
+        }
+        let app_dir = crate::json::app_dir();
+        let marker = app_dir.join("pending_wv2_wipe");
+        if self.env.is_none() && !self.env_creating {
+            let _ = std::fs::remove_dir_all(app_dir.join("wv2_profile"));
+            let _ = std::fs::remove_file(&marker);
+            return true;
+        }
+        std::fs::write(&marker, b"1").is_ok()
+    }
+
     pub fn set_realtime_compress(&mut self, on: bool) {
         self.realtime_compress = on;
         if on {
@@ -977,6 +1311,7 @@ impl WebViewManager {
             g.clear();
         }
         self.pending.clear();
+        self.pending_private.clear();
         self.env = None;
         self.env_creating = false;
         self.active_tab = None;
@@ -1006,14 +1341,30 @@ impl WebViewManager {
             self.env_req_ms = self.boot_origin.elapsed().as_millis() as u64;
         }
 
-        let profile_dir = crate::json::app_dir().join("wv2_profile");
+        let app_dir = crate::json::app_dir();
+        let profile_dir = app_dir.join("wv2_profile");
+        let wipe_marker = app_dir.join("pending_wv2_wipe");
+        if wipe_marker.exists() {
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            let _ = std::fs::remove_file(&wipe_marker);
+        }
         let _ = std::fs::create_dir_all(&profile_dir);
         let user_data = HSTRING::from(profile_dir.to_string_lossy().as_ref());
 
         let mem = memopt::system_memory_info();
         let renderer_limit = memopt::recommended_renderer_limit(mem.total_phys_mb);
         let extra = std::env::var("LUMEN_WV2_EXTRA_ARGS").unwrap_or_default();
-        let args = build_browser_args_for_preset(self.preset, renderer_limit, &extra);
+        let v8_cap_mb = std::env::var("LUMEN_V8_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&n| (64..=1024).contains(&n));
+        let args = build_browser_args_for_preset(
+            self.preset,
+            renderer_limit,
+            &extra,
+            self.gpu_sandbox_oop,
+            v8_cap_mb,
+        );
 
         let ext_enabled = Self::has_desired_extensions();
         self.extensions_enabled_in_env = ext_enabled;
@@ -1115,9 +1466,9 @@ impl WebViewManager {
             }
             return;
         };
-        if let Some((tab_id, url, _activate)) = self.pending.first().cloned() {
-            self.pending.remove(0);
-            let _ = self.attach_tab_controller(tab_id, url, ctrl, wv);
+        if let Some(pos) = self.pending.iter().position(|(_, _, _, priv_m)| !*priv_m) {
+            let (tab_id, url, _activate, _private) = self.pending.remove(pos);
+            let _ = self.attach_tab_controller(tab_id, url, ctrl, wv, false);
             return;
         }
         if self.standby.is_none() {
@@ -1129,79 +1480,115 @@ impl WebViewManager {
         }
     }
 
-    pub fn open_or_navigate(&mut self, tab_id: u64, url: &str, bounds: RECT) {
+    fn open_or_navigate_inner(&mut self, tab_id: u64, url: &str, bounds: RECT, private: bool) {
         self.bounds = bounds;
         self.active_tab = Some(tab_id);
-        if self.tabs.contains_key(&tab_id) {
-            self.wake_tab_internal(tab_id);
-            let enable_global = self.adblock_enabled.load(Ordering::Relaxed);
-            if let Some(t) = self.tabs.get(&tab_id) {
-                let next_host = adblock::host_from_url(url).unwrap_or_default();
-                if !next_host.is_empty() {
-                    if let Ok(mut g) = t.page_host.write() {
-                        *g = next_host.clone();
-                    }
-                }
-                if self.adblock_mode == AdblockMode::Cdp {
+        if let Some(existing_private) = self.tabs.get(&tab_id).map(|t| t.private) {
+            if existing_private != private {
+                // Never cross-reuse a tab controller between normal and Private modes.
+                if let Some(old) = self.tabs.remove(&tab_id) {
                     unsafe {
-                        apply_cdp_adblock(
-                            &t.webview,
-                            enable_global,
-                            &next_host,
-                            &t.cdp_net_enabled,
-                            &t.cdp_lf_subscribed,
-                            &self.adblock_hits,
-                        );
+                        let _ = old.controller.Close();
                     }
                 }
-                let u = HSTRING::from(url);
-                unsafe {
-                    let _ = t.webview.Navigate(PCWSTR(u.as_ptr()));
+            } else {
+                self.wake_tab_internal(tab_id);
+                let enable_global = self.adblock_enabled.load(Ordering::Relaxed);
+                if let Some(t) = self.tabs.get(&tab_id) {
+                    let next_host = adblock::host_from_url(url).unwrap_or_default();
+                    if !next_host.is_empty() {
+                        if let Ok(mut g) = t.page_host.write() {
+                            *g = next_host.clone();
+                        }
+                    }
+                    if self.adblock_mode == AdblockMode::Cdp {
+                        unsafe {
+                            apply_cdp_adblock(
+                                &t.webview,
+                                enable_global,
+                                &next_host,
+                                &t.cdp_net_enabled,
+                                &t.cdp_lf_subscribed,
+                                &self.adblock_hits,
+                            );
+                        }
+                    }
+                    let u = HSTRING::from(url);
+                    unsafe {
+                        let _ = t.webview.Navigate(PCWSTR(u.as_ptr()));
+                    }
                 }
+                self.sync_visibility(Some(tab_id));
+                return;
             }
-            self.sync_visibility(Some(tab_id));
-            return;
         }
-        if let Some(p) = self.pending.iter_mut().find(|(id, _, _)| *id == tab_id) {
+        if let Some(p) = self.pending.iter_mut().find(|(id, _, _, _)| *id == tab_id) {
             p.1 = url.to_string();
             p.2 = true;
+            p.3 = p.3 || private;
+            if p.3 {
+                self.pending_private.insert(tab_id);
+            }
             return;
         }
-        if let Some((ctrl, wv)) = self.standby.take() {
-            let _ = self.attach_tab_controller(tab_id, url.to_string(), ctrl, wv);
-            return;
+        // Never adopt non-private standby controller for a private tab.
+        if !private {
+            if let Some((ctrl, wv)) = self.standby.take() {
+                let _ = self.attach_tab_controller(tab_id, url.to_string(), ctrl, wv, false);
+                return;
+            }
+        } else {
+            self.pending_private.insert(tab_id);
         }
         if let Some(env) = self.env.clone() {
-            self.spawn_controller(&env, tab_id, url.to_string());
+            self.spawn_controller(&env, tab_id, url.to_string(), private);
         } else {
-            self.pending.push((tab_id, url.to_string(), true));
+            self.pending.push((tab_id, url.to_string(), true, private));
             self.ensure_env();
         }
+    }
+
+    pub fn open_or_navigate(&mut self, tab_id: u64, url: &str, bounds: RECT) {
+        self.open_or_navigate_inner(tab_id, url, bounds, false);
+    }
+
+    /// Opens a tab in an ephemeral InPrivate WebView2 controller (`IsInPrivateModeEnabled(true)`).
+    #[allow(dead_code)]
+    pub fn open_or_navigate_private(&mut self, tab_id: u64, url: &str, bounds: RECT) {
+        self.open_or_navigate_inner(tab_id, url, bounds, true);
     }
 
     /// Spawns a Pro tab controller hidden in the background without changing `active_tab`.
     #[allow(dead_code)]
     pub fn open_background_tab(&mut self, tab_id: u64, url: &str) {
         if self.tabs.contains_key(&tab_id)
-            || self.pending.iter().any(|(id, _, _)| *id == tab_id)
+            || self.pending.iter().any(|(id, _, _, _)| *id == tab_id)
         {
             return;
         }
         if let Some((ctrl, wv)) = self.standby.take() {
-            let _ = self.attach_tab_controller(tab_id, url.to_string(), ctrl, wv);
+            let _ = self.attach_tab_controller(tab_id, url.to_string(), ctrl, wv, false);
             return;
         }
         if let Some(env) = self.env.clone() {
-            self.spawn_controller(&env, tab_id, url.to_string());
+            self.spawn_controller(&env, tab_id, url.to_string(), false);
         } else {
-            self.pending.push((tab_id, url.to_string(), false));
+            self.pending.push((tab_id, url.to_string(), false, false));
             self.ensure_env();
         }
     }
 
-    fn spawn_controller(&self, env: &ICoreWebView2Environment, tab_id: u64, url: String) {
+    fn spawn_controller(
+        &self,
+        env: &ICoreWebView2Environment,
+        tab_id: u64,
+        url: String,
+        private: bool,
+    ) {
         let tx = self.tx.clone();
         let parent = self.parent;
+        let tx_err = tx.clone();
+        let url_err = url.clone();
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |hr, ctrl| {
                 let res = if hr.is_ok() {
@@ -1219,7 +1606,24 @@ impl WebViewManager {
             },
         ));
         unsafe {
-            let _ = env.CreateCoreWebView2Controller(parent, &handler);
+            if private {
+                let ok = (|| -> windows_core::Result<()> {
+                    let env10 = env.cast::<ICoreWebView2Environment10>()?;
+                    let opts = env10.CreateCoreWebView2ControllerOptions()?;
+                    opts.SetIsInPrivateModeEnabled(true)?;
+                    env10.CreateCoreWebView2ControllerWithOptions(parent, &opts, &handler)
+                })();
+                if let Err(e) = ok {
+                    let _ = tx_err.send(WvEvent::ControllerReady {
+                        tab_id,
+                        url: url_err,
+                        result: Err(format!("InPrivate controller unavailable: {e}")),
+                    });
+                    crate::net::notify_ui();
+                }
+            } else {
+                let _ = env.CreateCoreWebView2Controller(parent, &handler);
+            }
         }
     }
 
@@ -1235,8 +1639,8 @@ impl WebViewManager {
                 let queued = std::mem::take(&mut self.pending);
                 let has_queued = !queued.is_empty();
                 if !self.parent.0.is_null() {
-                    for (tid, url, _activate) in queued {
-                        self.spawn_controller(&env, tid, url);
+                    for (tid, url, _activate, private) in queued {
+                        self.spawn_controller(&env, tid, url, private);
                     }
                 } else {
                     self.pending = queued;
@@ -1251,6 +1655,7 @@ impl WebViewManager {
             }
             Err(e) => {
                 self.pending.clear();
+                self.pending_private.clear();
                 self.pending_ext_ui = None;
                 Some(e)
             }
@@ -1263,6 +1668,7 @@ impl WebViewManager {
         url: String,
         res: Result<ICoreWebView2Controller, String>,
     ) -> Option<String> {
+        let private = self.pending_private.remove(&tab_id);
         if self.ctrl_ready_ms == 0 {
             self.ctrl_ready_ms = self.boot_origin.elapsed().as_millis() as u64;
         }
@@ -1274,7 +1680,7 @@ impl WebViewManager {
             Ok(w) => w,
             Err(e) => return Some(format!("CoreWebView2 error: {e}")),
         };
-        self.attach_tab_controller(tab_id, url, ctrl, webview)
+        self.attach_tab_controller(tab_id, url, ctrl, webview, private)
     }
 
     fn attach_tab_controller(
@@ -1283,6 +1689,7 @@ impl WebViewManager {
         url: String,
         ctrl: ICoreWebView2Controller,
         webview: ICoreWebView2,
+        private: bool,
     ) -> Option<String> {
         let initial_host = adblock::host_from_url(&url).unwrap_or_default();
         let page_host = Arc::new(RwLock::new(initial_host.clone()));
@@ -1302,13 +1709,15 @@ impl WebViewManager {
                 let _ = settings.SetIsStatusBarEnabled(true);
                 let _ = settings.SetIsZoomControlEnabled(true);
                 let _ = settings.SetIsBuiltInErrorPageEnabled(true);
+                let _ = settings.SetAreHostObjectsAllowed(false);
+                let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
                 if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
                     let _ = s4.SetIsPasswordAutosaveEnabled(false);
                     let _ = s4.SetIsGeneralAutofillEnabled(false);
                 }
             }
 
-            // Security guards MUST register before Navigate starts.
+            // Security guards + NavigationCompleted MUST register before Navigate starts.
             let tx3 = self.tx.clone();
             let host_nav = page_host.clone();
             let adblock_flag_nav = self.adblock_enabled.clone();
@@ -1332,6 +1741,15 @@ impl WebViewManager {
                                 return Ok(());
                             }
                             if let Some(h) = adblock::host_from_url(&target) {
+                                if security::is_known_threat_host(&h) {
+                                    let _ = args.SetCancel(true);
+                                    let _ = tx3.send(WvEvent::ThreatBlocked {
+                                        tab_id,
+                                        uri: target,
+                                    });
+                                    crate::net::notify_ui();
+                                    return Ok(());
+                                }
                                 let changed = host_nav
                                     .write()
                                     .ok()
@@ -1382,23 +1800,75 @@ impl WebViewManager {
                 })),
                 &mut tok,
             );
+            let tx_perm = self.tx.clone();
             let _ = webview.add_PermissionRequested(
                 &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
                         let mut kind = Default::default();
-                        if args.PermissionKind(&mut kind).is_ok()
-                            && matches!(
-                                kind,
-                                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
-                                    | COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS
-                                    | COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
-                                    | COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS
-                                    | COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES
-                                    | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
-                                    | COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT
-                            )
-                        {
-                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        if args.PermissionKind(&mut kind).is_ok() {
+                            if let Some(label) = permission_kind_label(kind) {
+                                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                                let origin = {
+                                    let mut p = PWSTR::null();
+                                    if args.Uri(&mut p).is_ok() {
+                                        origin_of_url(&take_pwstr(p))
+                                    } else {
+                                        String::new()
+                                    }
+                                };
+                                let _ = tx_perm.send(WvEvent::PermissionBlocked {
+                                    tab_id,
+                                    origin,
+                                    kind: label.to_string(),
+                                });
+                                crate::net::notify_ui();
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            // NavigationCompleted registered before Navigate to avoid missing fast completions.
+            let tx4 = self.tx.clone();
+            let hint_nav = self.google_email_hint.clone();
+            let _ = webview.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |wv, _| {
+                    let _ = tx4.send(WvEvent::Loading {
+                        tab_id,
+                        loading: false,
+                    });
+                    crate::net::notify_ui();
+                    if let Some(wv) = wv {
+                        let mut sp = PWSTR::null();
+                        let src = if wv.Source(&mut sp).is_ok() {
+                            take_pwstr(sp)
+                        } else {
+                            String::new()
+                        };
+
+                        if src.starts_with("https://accounts.google.com/") {
+                            let hint = hint_nav.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                            if hint.contains('@') {
+                                let esc = json_escape_str(&hint);
+                                let fill = format!(
+                                    "(function(){{try{{var e={esc};var i=document.querySelector('input[type=\"email\"],#identifierId');if(i&&!i.value){{i.focus();i.value=e;i.dispatchEvent(new Event('input',{{bubbles:true}}));i.dispatchEvent(new Event('change',{{bubbles:true}}));}}}}catch(x){{}}}})();"
+                                );
+                                let fh = HSTRING::from(fill);
+                                let cb = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                                let _ = wv.ExecuteScript(PCWSTR(fh.as_ptr()), &cb);
+                            }
+                        }
+
+                        if security::is_trusted_extension_origin(&src) {
+                            let store_js = w!("(function(){if(window.__lumenStoreHook)return;window.__lumenStoreHook=1;document.addEventListener('click',function(ev){try{var el=ev.target&&ev.target.closest?ev.target.closest('button,a'):null;if(!el)return;var href=el.getAttribute('href')||'';var txt=(el.innerText||'').toLowerCase();var isXpi=/\\.xpi(\\?|$)/i.test(href);var isDetail=/\\/detail\\/|\\/addon\\//.test(location.pathname);var isAdd=txt.indexOf('add to')>=0||txt.indexOf('install')>=0;if(isXpi||(isDetail&&isAdd)){ev.preventDefault();ev.stopPropagation();if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage('lumen_install_ext:'+(isXpi?el.href:location.href));}}catch(e){}},true);})();");
+                            let cb = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                            let _ = wv.ExecuteScript(store_js, &cb);
+                        }
+
+                        if is_google_domain(&src) {
+                            check_google_cookies_on(&wv, &tx4);
                         }
                     }
                     Ok(())
@@ -1504,64 +1974,20 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // NavigationCompleted
-            let tx4 = self.tx.clone();
-            let hint_nav = self.google_email_hint.clone();
-            let _ = webview.add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(move |wv, _| {
-                    let _ = tx4.send(WvEvent::Loading {
-                        tab_id,
-                        loading: false,
-                    });
-                    crate::net::notify_ui();
-                    if let Some(wv) = wv {
-                        let mut sp = PWSTR::null();
-                        let src = if wv.Source(&mut sp).is_ok() {
-                            take_pwstr(sp)
-                        } else {
-                            String::new()
-                        };
-
-                        if src.starts_with("https://accounts.google.com/") {
-                            let hint = hint_nav.lock().ok().map(|g| g.clone()).unwrap_or_default();
-                            if hint.contains('@') {
-                                let esc = json_escape_str(&hint);
-                                let fill = format!(
-                                    "(function(){{try{{var e={esc};var i=document.querySelector('input[type=\"email\"],#identifierId');if(i&&!i.value){{i.focus();i.value=e;i.dispatchEvent(new Event('input',{{bubbles:true}}));i.dispatchEvent(new Event('change',{{bubbles:true}}));}}}}catch(x){{}}}})();"
-                                );
-                                let fh = HSTRING::from(fill);
-                                let cb = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                                let _ = wv.ExecuteScript(PCWSTR(fh.as_ptr()), &cb);
-                            }
-                        }
-
-                        if src.contains("chromewebstore.google.com")
-                            || src.contains("chrome.google.com/webstore")
-                            || src.contains("addons.mozilla.org")
-                        {
-                            let store_js = w!("(function(){if(window.__lumenStoreHook)return;window.__lumenStoreHook=1;document.addEventListener('click',function(ev){try{var el=ev.target&&ev.target.closest?ev.target.closest('button,a'):null;if(!el)return;var href=el.getAttribute('href')||'';var txt=(el.innerText||'').toLowerCase();var isXpi=/\\.xpi(\\?|$)/i.test(href);var isDetail=/\\/detail\\/|\\/addon\\//.test(location.pathname);var isAdd=txt.indexOf('add to')>=0||txt.indexOf('install')>=0;if(isXpi||(isDetail&&isAdd)){ev.preventDefault();ev.stopPropagation();if(window.chrome&&window.chrome.webview)window.chrome.webview.postMessage('lumen_install_ext:'+(isXpi?el.href:location.href));}}catch(e){}},true);})();");
-                            let cb = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                            let _ = wv.ExecuteScript(store_js, &cb);
-                        }
-
-                        if is_google_domain(&src) {
-                            check_google_cookies_on(&wv, &tx4);
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            );
-
-            // Intercept Chrome/Firefox .crx/.xpi downloads strictly from verified stores/CDNs
+            // Hardened downloads: verified store redirect, rate-limit, ext/double-ext block,
+            // filename sanitization, and completion Mark-of-the-Web (`:Zone.Identifier`).
             if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
                 let tx_dl = self.tx.clone();
+                let dl_limiter = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                    Duration::from_secs(10),
+                    3,
+                )));
                 let _ = wv4.add_DownloadStarting(
                     &DownloadStartingEventHandler::create(Box::new(move |wv, args| {
                         if let Some(args) = args {
-                            let dl_uri = args
-                                .DownloadOperation()
-                                .ok()
+                            let op_opt = args.DownloadOperation().ok();
+                            let dl_uri = op_opt
+                                .as_ref()
                                 .and_then(|op| {
                                     let mut p = PWSTR::null();
                                     op.Uri(&mut p).ok().map(|_| take_pwstr(p))
@@ -1592,6 +2018,102 @@ impl WebViewManager {
                                     dl_uri
                                 };
                                 let _ = tx_dl.send(WvEvent::InstallStoreUrl(target));
+                                crate::net::notify_ui();
+                                return Ok(());
+                            }
+
+                            let raw_path = {
+                                let mut p = PWSTR::null();
+                                if args.ResultFilePath(&mut p).is_ok() {
+                                    take_pwstr(p)
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let raw_name = Path::new(&raw_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| {
+                                    dl_uri
+                                        .split(['?', '#'])
+                                        .next()
+                                        .and_then(|s| s.rsplit('/').next())
+                                        .unwrap_or("download")
+                                        .to_string()
+                                });
+                            let clean_name = security::sanitize_download_filename(&raw_name);
+
+                            let allowed = dl_limiter
+                                .lock()
+                                .ok()
+                                .is_none_or(|mut lim| lim.allow(Instant::now()));
+                            if !allowed {
+                                let _ = args.SetCancel(true);
+                                let _ = args.SetHandled(true);
+                                let _ = tx_dl.send(WvEvent::DownloadBlocked {
+                                    tab_id,
+                                    uri: dl_uri,
+                                    filename: clean_name,
+                                    reason: "rate limit (max 3 downloads / 10s)".into(),
+                                });
+                                crate::net::notify_ui();
+                                return Ok(());
+                            }
+
+                            if security::has_double_extension(&raw_name)
+                                || security::has_double_extension(&clean_name)
+                                || security::is_dangerous_download_ext(&raw_name)
+                                || security::is_dangerous_download_ext(&clean_name)
+                            {
+                                let _ = args.SetCancel(true);
+                                let _ = args.SetHandled(true);
+                                let reason = if security::has_double_extension(&raw_name)
+                                    || security::has_double_extension(&clean_name)
+                                {
+                                    "double extension blocked"
+                                } else {
+                                    "dangerous executable extension blocked"
+                                };
+                                let _ = tx_dl.send(WvEvent::DownloadBlocked {
+                                    tab_id,
+                                    uri: dl_uri,
+                                    filename: clean_name,
+                                    reason: reason.into(),
+                                });
+                                crate::net::notify_ui();
+                                return Ok(());
+                            }
+
+                            let dst = safe_downloads_target(&clean_name);
+                            let dst_str = dst.to_string_lossy().into_owned();
+                            let h_dst = HSTRING::from(dst_str.as_str());
+                            let _ = args.SetResultFilePath(PCWSTR(h_dst.as_ptr()));
+
+                            if let Some(op) = op_opt {
+                                let src_for_motw = dl_uri.clone();
+                                let mut state_tok = 0i64;
+                                let _ = op.add_StateChanged(
+                                    &StateChangedEventHandler::create(Box::new(move |op, _| {
+                                        if let Some(op) = op {
+                                            let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+                                            if op.State(&mut st).is_ok()
+                                                && st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                                            {
+                                                let mut fp = PWSTR::null();
+                                                if op.ResultFilePath(&mut fp).is_ok() {
+                                                    let final_path = take_pwstr(fp);
+                                                    let _ = write_motw_for_path(
+                                                        &final_path,
+                                                        &src_for_motw,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    })),
+                                    &mut state_tok,
+                                );
                             }
                         }
                         Ok(())
@@ -1599,6 +2121,252 @@ impl WebViewManager {
                     &mut tok,
                 );
             }
+
+            // External URI scheme launches: default-deny + prompt metadata event.
+            if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
+                let tx_ext = self.tx.clone();
+                let _ = wv18.add_LaunchingExternalUriScheme(
+                    &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let _ = args.SetCancel(true);
+                            let mut up = PWSTR::null();
+                            let uri = if args.Uri(&mut up).is_ok() {
+                                take_pwstr(up)
+                            } else {
+                                String::new()
+                            };
+                            let mut op = PWSTR::null();
+                            let origin = if args.InitiatingOrigin(&mut op).is_ok() {
+                                origin_of_url(&take_pwstr(op))
+                            } else {
+                                String::new()
+                            };
+                            let mut ui = windows_core::BOOL(0);
+                            let user_initiated =
+                                args.IsUserInitiated(&mut ui).is_ok() && ui.as_bool();
+                            let _ = tx_ext.send(WvEvent::ExternalUri {
+                                tab_id,
+                                uri: sanitize_prompt_text(&uri, 240),
+                                origin,
+                                user_initiated,
+                            });
+                            crate::net::notify_ui();
+                        }
+                        Ok(())
+                    })),
+                    &mut tok,
+                );
+            }
+
+            // TLS certificate errors: fail closed (cancel) + emit event.
+            if let Ok(wv14) = webview.cast::<ICoreWebView2_14>() {
+                let tx_tls = self.tx.clone();
+                let _ = wv14.add_ServerCertificateErrorDetected(
+                    &ServerCertificateErrorDetectedEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args {
+                                let _ = args.SetAction(
+                                    COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL,
+                                );
+                                let mut up = PWSTR::null();
+                                let uri = if args.RequestUri(&mut up).is_ok() {
+                                    take_pwstr(up)
+                                } else {
+                                    String::new()
+                                };
+                                let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                                let code = if args.ErrorStatus(&mut status).is_ok() {
+                                    status.0
+                                } else {
+                                    0
+                                };
+                                let _ = tx_tls.send(WvEvent::TlsError {
+                                    tab_id,
+                                    uri,
+                                    status: code,
+                                });
+                                crate::net::notify_ui();
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut tok,
+                );
+            }
+
+            // SaveFileSecurityCheckStarting: secondary OS-level dangerous file guard.
+            if let Ok(wv26) = webview.cast::<ICoreWebView2_26>() {
+                let tx_sf = self.tx.clone();
+                let _ = wv26.add_SaveFileSecurityCheckStarting(
+                    &SaveFileSecurityCheckStartingEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut fp = PWSTR::null();
+                            let fpath = if args.FilePath(&mut fp).is_ok() {
+                                take_pwstr(fp)
+                            } else {
+                                String::new()
+                            };
+                            let mut ep = PWSTR::null();
+                            let fext = if args.FileExtension(&mut ep).is_ok() {
+                                take_pwstr(ep)
+                            } else {
+                                String::new()
+                            };
+                            let mut dp = PWSTR::null();
+                            let doc_uri = if args.DocumentOriginUri(&mut dp).is_ok() {
+                                take_pwstr(dp)
+                            } else {
+                                String::new()
+                            };
+                            let fname = Path::new(&fpath)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let probe = if fext.is_empty() {
+                                String::new()
+                            } else if fext.starts_with('.') {
+                                format!("file{fext}")
+                            } else {
+                                format!("file.{fext}")
+                            };
+                            if security::is_dangerous_download_ext(&fname)
+                                || security::has_double_extension(&fname)
+                                || (!probe.is_empty() && security::is_dangerous_download_ext(&probe))
+                            {
+                                let _ = args.SetCancelSave(true);
+                                let _ = tx_sf.send(WvEvent::DownloadBlocked {
+                                    tab_id,
+                                    uri: doc_uri,
+                                    filename: security::sanitize_download_filename(&fname),
+                                    reason: "save security check blocked".into(),
+                                });
+                                crate::net::notify_ui();
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut tok,
+                );
+            }
+
+            // ScreenCaptureStarting: default-deny screen/window/tab capture.
+            if let Ok(wv27) = webview.cast::<ICoreWebView2_27>() {
+                let tx_sc = self.tx.clone();
+                let _ = wv27.add_ScreenCaptureStarting(
+                    &ScreenCaptureStartingEventHandler::create(Box::new(move |wv, args| {
+                        if let Some(args) = args {
+                            let _ = args.SetCancel(true);
+                            let _ = args.SetHandled(true);
+                            let origin = args
+                                .OriginalSourceFrameInfo()
+                                .ok()
+                                .and_then(|fi| {
+                                    let mut p = PWSTR::null();
+                                    fi.Source(&mut p).ok().map(|_| take_pwstr(p))
+                                })
+                                .or_else(|| {
+                                    wv.and_then(|w| {
+                                        let mut p = PWSTR::null();
+                                        w.Source(&mut p).ok().map(|_| take_pwstr(p))
+                                    })
+                                })
+                                .map(|s| origin_of_url(&s))
+                                .unwrap_or_default();
+                            let _ = tx_sc.send(WvEvent::ScreenCaptureBlocked { tab_id, origin });
+                            crate::net::notify_ui();
+                        }
+                        Ok(())
+                    })),
+                    &mut tok,
+                );
+            }
+
+            // BasicAuthenticationRequested: cancel modal credential prompts.
+            if let Ok(wv10) = webview.cast::<ICoreWebView2_10>() {
+                let tx_ba = self.tx.clone();
+                let _ = wv10.add_BasicAuthenticationRequested(
+                    &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let _ = args.SetCancel(true);
+                            let mut up = PWSTR::null();
+                            let uri = if args.Uri(&mut up).is_ok() {
+                                take_pwstr(up)
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx_ba.send(WvEvent::BasicAuthBlocked { tab_id, uri });
+                            crate::net::notify_ui();
+                        }
+                        Ok(())
+                    })),
+                    &mut tok,
+                );
+            }
+
+            // ScriptDialogOpening: auto-dismiss without Accept(), rate-limit 2/10s, truncate <=240 chars.
+            let tx_dlg = self.tx.clone();
+            let dlg_limiter = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(10),
+                2,
+            )));
+            let _ = webview.add_ScriptDialogOpening(
+                &ScriptDialogOpeningEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let allowed = dlg_limiter
+                            .lock()
+                            .ok()
+                            .is_none_or(|mut lim| lim.allow(Instant::now()));
+                        if allowed {
+                            let mut up = PWSTR::null();
+                            let uri = if args.Uri(&mut up).is_ok() {
+                                take_pwstr(up)
+                            } else {
+                                String::new()
+                            };
+                            let mut mp = PWSTR::null();
+                            let msg = if args.Message(&mut mp).is_ok() {
+                                sanitize_prompt_text(&take_pwstr(mp), 240)
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx_dlg.send(WvEvent::ScriptDialogBlocked {
+                                tab_id,
+                                uri,
+                                message: msg,
+                            });
+                            crate::net::notify_ui();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            // Fullscreen anti-spoof origin notification.
+            let tx_fs = self.tx.clone();
+            let _ = webview.add_ContainsFullScreenElementChanged(
+                &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        let mut fs = windows_core::BOOL(0);
+                        if wv.ContainsFullScreenElement(&mut fs).is_ok() {
+                            let mut sp = PWSTR::null();
+                            let origin = if wv.Source(&mut sp).is_ok() {
+                                origin_of_url(&take_pwstr(sp))
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx_fs.send(WvEvent::FullscreenChanged {
+                                tab_id,
+                                origin,
+                                active: fs.as_bool(),
+                            });
+                            crate::net::notify_ui();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
 
             let tx_msg = self.tx.clone();
             let _ = webview.add_WebMessageReceived(
@@ -1630,21 +2398,60 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // NewWindowRequested (SSRF & protocol filtered)
+            // NewWindowRequested: require user gesture, 1/s rate cap, SSRF/threat check, noopener (never SetNewWindow).
             let tx5 = self.tx.clone();
+            let popup_limiter = Arc::new(Mutex::new(SlidingRateLimiter::new(
+                Duration::from_secs(1),
+                1,
+            )));
             let _ = webview.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
+                        let _ = args.SetHandled(true);
                         let mut p = PWSTR::null();
-                        if args.Uri(&mut p).is_ok() {
-                            let u = take_pwstr(p);
-                            let _ = args.SetHandled(true);
-                            if (u.starts_with("http://") || u.starts_with("https://"))
-                                && security::is_safe_webview_nav(&u, true)
-                            {
-                                let _ = tx5.send(WvEvent::NewTab(u));
-                            }
+                        let u = if args.Uri(&mut p).is_ok() {
+                            take_pwstr(p)
+                        } else {
+                            String::new()
+                        };
+                        let mut ui = windows_core::BOOL(0);
+                        let user_init = args.IsUserInitiated(&mut ui).is_ok() && ui.as_bool();
+                        if !user_init {
+                            let _ = tx5.send(WvEvent::PopupBlocked {
+                                tab_id,
+                                uri: u,
+                                reason: "not user-initiated".into(),
+                            });
+                            crate::net::notify_ui();
+                            return Ok(());
                         }
+                        let rate_ok = popup_limiter
+                            .lock()
+                            .ok()
+                            .is_none_or(|mut lim| lim.allow(Instant::now()));
+                        if !rate_ok {
+                            let _ = tx5.send(WvEvent::PopupBlocked {
+                                tab_id,
+                                uri: u,
+                                reason: "rate limit (max 1 popup / 1s)".into(),
+                            });
+                            crate::net::notify_ui();
+                            return Ok(());
+                        }
+                        let safe_http = (u.starts_with("http://") || u.starts_with("https://"))
+                            && security::is_safe_webview_nav(&u, true)
+                            && !adblock::host_from_url(&u)
+                                .is_some_and(|h| security::is_known_threat_host(&h));
+                        if safe_http {
+                            let _ = tx5.send(WvEvent::NewTabFrom { url: u, private });
+                        } else {
+                            let _ = tx5.send(WvEvent::PopupBlocked {
+                                tab_id,
+                                uri: u,
+                                reason: "unsafe target".into(),
+                            });
+                        }
+                        crate::net::notify_ui();
                     }
                     Ok(())
                 })),
@@ -1755,6 +2562,7 @@ impl WebViewManager {
                 playing_audio: false,
                 keep_awake: false,
                 muted: false,
+                private,
                 hidden_since: if vis { None } else { Some(Instant::now()) },
                 page_host,
                 adblock_token: Mutex::new(adblock_token),
@@ -2023,7 +2831,7 @@ impl WebViewManager {
             self.refresh_pro_process_infos();
             let _ = self.clear_browsing_cache();
             let known = self.pro_process_pids();
-            let _ = memopt::adaptive_compress_with_roles(self.has_any_keep_awake(), known.as_deref());
+            let _ = memopt::compress_on_pressure(self.has_any_keep_awake(), known.as_deref());
         }
         to_discard
     }
@@ -2035,7 +2843,8 @@ impl WebViewManager {
             }
             self.suspended_count += 1;
             let known = self.pro_process_pids();
-            let _ = memopt::adaptive_compress_with_roles(self.has_any_keep_awake(), known.as_deref());
+            // Per #80: trim working set right after background tab suspension.
+            let _ = memopt::compress_on_pressure(self.has_any_keep_awake(), known.as_deref());
         }
     }
 
@@ -2046,7 +2855,8 @@ impl WebViewManager {
     }
 
     pub fn close_tab(&mut self, tab_id: u64) {
-        self.pending.retain(|(id, _, _)| *id != tab_id);
+        self.pending.retain(|(id, _, _, _)| *id != tab_id);
+        self.pending_private.remove(&tab_id);
         if let Some(t) = self.tabs.remove(&tab_id) {
             unsafe {
                 let _ = t.controller.Close();
@@ -2140,7 +2950,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_presets_preserve_site_isolation_and_sanitize_extra_args() {
+    fn all_presets_preserve_site_isolation_and_allowlist_extra_args() {
         for p in [
             Wv2Preset::Base,
             Wv2Preset::FastV8,
@@ -2151,7 +2961,9 @@ mod tests {
             let args = build_browser_args_for_preset(
                 p,
                 3,
-                "--no-sandbox --disable-sandbox --single-process --disable-site-isolation-trials --disable-web-security --ignore-certificate-errors --allow-running-insecure-content --disable-features=StrictOriginIsolation --site-per-process=0 --isolate-origins=x --enable-zero-copy",
+                "--no-sandbox --disable-sandbox --single-process --disable-site-isolation-trials --disable-web-security --ignore-certificate-errors --allow-running-insecure-content --disable-features=StrictOriginIsolation --site-per-process=0 --isolate-origins=x --unknown-evil-flag=1 --renderer-process-limit=99 --disk-cache-size=9999999999 --js-flags=\"--expose-gc --memory-reducer\" --enable-zero-copy",
+                false,
+                None,
             );
             assert!(args.contains("--site-per-process"), "{p:?} missing site-per-process");
             assert!(args.contains("StrictOriginIsolation"), "{p:?} missing StrictOriginIsolation");
@@ -2164,9 +2976,13 @@ mod tests {
             assert!(!args.contains("--allow-running-insecure-content"));
             assert!(!args.contains("--site-per-process=0"));
             assert!(!args.contains("--isolate-origins="));
+            assert!(!args.contains("--unknown-evil-flag"));
+            assert!(!args.contains("--renderer-process-limit=99"));
+            assert!(!args.contains("9999999999"));
+            assert!(!args.contains("--expose-gc"));
             assert!(args.contains("--enable-zero-copy"));
         }
-        let hf = build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "");
+        let hf = build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "", false, None);
         assert!(hf.contains("--in-process-gpu"));
         assert!(!hf.contains("--disable-gpu-shader-disk-cache"));
         assert!(!hf.contains("PartitionAllocEventuallyZeroFreedMemory"));
@@ -2176,9 +2992,32 @@ mod tests {
         assert!(hf.contains("--no-service-autorun"));
         assert!(!hf.contains("--optimize-for-size"));
 
-        assert!(build_browser_args_for_preset(Wv2Preset::InprocGpu, 3, "").contains("--in-process-gpu"));
-        assert!(build_browser_args_for_preset(Wv2Preset::LowRam, 3, "").contains("--enable-low-end-device-mode"));
-        assert!(!build_browser_args_for_preset(Wv2Preset::FastV8, 3, "").contains("--optimize-for-size"));
+        // OOP GPU sandbox switch omits --in-process-gpu cleanly.
+        let hf_oop = build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "", true, Some(128));
+        assert!(!hf_oop.contains("--in-process-gpu"));
+        assert!(hf_oop.contains("--max-old-space-size=128"));
+        assert!(hf_oop.contains("--optimize-for-size"));
+
+        assert!(build_browser_args_for_preset(Wv2Preset::InprocGpu, 3, "", false, None).contains("--in-process-gpu"));
+        assert!(!build_browser_args_for_preset(Wv2Preset::InprocGpu, 3, "", true, None).contains("--in-process-gpu"));
+        assert!(build_browser_args_for_preset(Wv2Preset::LowRam, 3, "", false, None).contains("--enable-low-end-device-mode"));
+        assert!(!build_browser_args_for_preset(Wv2Preset::FastV8, 3, "", false, None).contains("--optimize-for-size"));
+    }
+
+    #[test]
+    fn rate_limiter_and_prompt_helpers_work() {
+        let t0 = Instant::now();
+        let mut rl = SlidingRateLimiter::new(Duration::from_secs(10), 2);
+        assert!(rl.allow(t0));
+        assert!(rl.allow(t0 + Duration::from_secs(2)));
+        assert!(!rl.allow(t0 + Duration::from_secs(5)));
+        assert!(rl.allow(t0 + Duration::from_secs(10)));
+
+        assert_eq!(origin_of_url("https://Example.COM/a/b?c=1#d"), "https://Example.COM");
+        let dirty = "hello\r\n\u{202E}world";
+        let clean = sanitize_prompt_text(dirty, 240);
+        assert!(!clean.contains('\r') && !clean.contains('\n') && !clean.contains('\u{202E}'));
+        assert_eq!(sanitize_prompt_text(&"a".repeat(300), 240).chars().count(), 241);
     }
 
     #[test]

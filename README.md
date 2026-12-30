@@ -1,6 +1,6 @@
 # Lumen
 
-A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first WebView2** rendering engine (strict Site Isolation + in-process GPU tuning), zero-buffer CDP ad/tracker blocking, adaptive memory management, a built-in Security & Privacy Shield, and Chrome & Firefox extension support.
+A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first WebView2** rendering engine (strict Site Isolation, chrome-strip `Backbuffer`, zero-buffer CDP ad/tracker blocking, optional Hardened OOP GPU sandbox), comprehensive dangerous-site defenses, true Private Mode, real-time OS memory guardrails, and Chrome & Firefox extension support.
 
 ---
 
@@ -8,7 +8,7 @@ A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first W
 
 - **Pro-First Hybrid Engine (`Pro` default / optional `Lite`)**
   - **Pro engine (default for websites):** Embedded Windows WebView2 runtime tuned with **`hybrid_fast`** (`--site-per-process`, `StrictOriginIsolation`, `--in-process-gpu`, `--renderer-process-limit=2`, `--js-flags="--memory-reducer"`, `64 / 32 MB` disk/media caches, GPU shader disk cache enabled, `2` raster threads, `PartitionAllocMemoryReclaimer`, `--no-service-autorun`, dead Edge/PrivacySandbox feature disables, `5 s / 30 s` background tab sleep, Fluent overlay scrollbars, custom crash reporting), **T=0 environment + OS DNS pre-warm**, **navigate-first** controller boot, **zero-buffer CDP `Network.setBlockedURLs`** (2 IPC calls vs 245, `0 B` response buffers), and **lazy extension runtime loading** (enabled only when extensions are installed). Full compatibility across YouTube, Spotify/DRM media, Twitch, Google sign-in, CAPTCHA/Turnstile, and DevTools (`F12`).
-  - **Lite engine (instant New Tab & optional fallback):** Pure Win32 GDI + WinHTTP renderer powering instant New Tab (`about:blank`, `8.9 MB` WS / `14.9 MB` private), built-in `lumen://` pages, and an optional low-RAM reading fallback toggled per tab (`Ctrl+Shift+E` / URL bar) or in `lumen://settings` (`Full Pro`, `Smart Hybrid`, `Lite Mode`).
+  - **Lite engine (instant New Tab & optional fallback):** Pure Win32 GDI + pure-Rust PNG/JPEG/GIF/BMP/ICO header-checked renderer powering instant New Tab (`about:blank`, `11.6 MB` TaskMgr `PrivWS` / `14.4 MB` private commit), built-in `lumen://` pages, and an optional `< 40 MB` reading fallback toggled per tab (`Ctrl+Shift+E` / URL bar) or in `lumen://settings` (`Full Pro`, `Smart Hybrid`, `Lite Mode`). Zero `google.com/s2` favicon leaks (origin `/favicon.ico` only).
 - **Command Palette, Productivity & Tab Management**
   - **Command Palette (`Ctrl+Shift+P` / `Ctrl+Space`):** Centered fuzzy-searchable launcher over actions, open tabs, bookmarks, history, and `lumen://` pages.
   - **Pinned Tabs & Tab Audio/Mute:** Right-click to pin/unpin (compact icon-only pills protected from `Ctrl+W`, close-others/close-right, and idle discard); interactive tab mute button (`Ctrl+M` or right-click).
@@ -16,14 +16,19 @@ A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first W
   - **Session Restore, Compact Tab Bar & Bookmark HTML Export:** Optional restart session restore, compact `30px` tab strip, save page HTML (`Ctrl+S` with Mark-of-the-Web), collision-numbered Netscape HTML bookmark export, and smooth toast notifications.
 - **First-Run Setup & 5 Accent Themes**
   - Guided 3-step onboarding (`lumen://welcome`) with **Dark Obsidian** and **Frosted Light** modes, **5 accent colors**, search engine selection, and optional Chrome/Edge import.
+- **Dangerous-Site Protection & Private Mode (Sprint 4 Hardened)**
+  - **Host-level WebView2 guards:** Default-deny external URI schemes (`LaunchingExternalUriScheme`: blocks `ms-msdt:`, `search-ms:`, `shell:`, `cmd:`, `file:`), fail-closed TLS errors (`ServerCertificateErrorDetected`), default-deny permissions (`Camera`, `Microphone`, `Geolocation`, `Notifications`, `ScreenCapture`), `BasicAuth` anti-spoof guard, `ScriptDialogOpening` alert-loop throttling (`2/10 s`), `NewWindowRequested` user-gesture/rate-limit (`1/s`, `noopener`), persistent anti-spoof fullscreen origin overlay (`ContainsFullScreenElementChanged`), `SetAreHostObjectsAllowed(false)`, and safe `ProcessFailed` recovery (`lumen://warning`, no crash loops).
+  - **Downloads, Extensions & Phishing Defense:** Executable/double-extension (`.pdf.exe`) blocking, BiDi/reserved-name (`COM0-9`/`LPT0-9`)/ADS filename sanitization, enforced Mark-of-the-Web (`:Zone.Identifier`), download rate limit (`3/10 s`), exact `clients2.googleusercontent.com` allowlist + post-redirect check, in-memory-only extension bridge (`v6`), zero-telemetry offline SHA-256 `LMNTDB01` threat DB (`lumen://warning`), and 1-click **Hardened Sandbox (OOP GPU)** toggle in `lumen://security`.
+  - **True Private Mode (`Ctrl+Shift+N`) & Complete Clear Data:** Ephemeral `IsInPrivateModeEnabled(true)` tabs with zero history/session/`closed_tabs`/Google-badge persistence, plus full `ClearBrowsingDataAll` (including favicons, history, downloads, session, and `pending_wv2_wipe` marker when Pro is closed).
 - **Low-Memory Design & OOM Fault-Tolerance**
-  - Role-aware WebView2 process inspection (`ICoreWebView2Environment13::GetProcessExtendedInfos` fallback-safe cache), pressure-gated working-set trimming (avoids active-tab page-fault sawtooths), background tab suspension (`5 s`) and discard (`30 s`), EcoQoS (`SetProcessInformation`), lazy history caching, `500 ms` idle timer (`1000 ms` minimized), minimized `Backbuffer` freeing, dirty-rect caret repainting, opt-in warm standby controller (`+` hover or `LUMEN_STANDBY_CONTROLLER=1`), and `ProcessFailed` OOM/browser-exit recovery with crash-loop guard.
+  - Chrome-strip `Backbuffer` behind Pro tabs (`-5.28 MB` real `PrivBytes`), minimized `WM_PAINT` skip, honest 1-syscall Task Manager **`PrivWS`** RAM pill, tiered `ProcessMemoryPriority` + `IGNORE_TIMER_RESOLUTION`, **Job Object soft-limit notification** (hibernates idle tabs before OOM, never hard-kills), `128`-entry LRU favicon cap, and `500 ms` idle timer (`1000 ms` minimized).
   - Verified **Pro + Site Isolation** measurements vs Google Chrome and Microsoft Edge ([BENCHMARKS.md](BENCHMARKS.md)):
-    - **`example.com`:** `133.8 MB` priv / `338.3 MB` WS (`6` procs, `2.36 s` CPU) vs Chrome `288.4 / 712.1 MB` (`16` procs) & Edge `429.4 / 946.7 MB` (`19` procs); `682 ms` cold load vs `635 / 821 ms`.
-    - **`Wikipedia`:** `204.6 MB` priv / `425.2 MB` WS (`6` procs, `4.19 s` CPU) vs Chrome `383.0 / 775.0 MB` & Edge `480.6 / 999.0 MB`; `1149 ms` cold load (`1043 ms` warm) vs `1448 / 1534 ms`.
-    - **`YouTube`:** `436.9 MB` priv / `730.9 MB` WS (`8` procs, `9.59 s` CPU) vs Chrome `557.1 / 1037.9 MB` & Edge `808.6 / 1365.4 MB`; `2014 ms` cold load (`1952 ms` warm) vs `9199 / 4325 ms`.
-    - **3-Tab Multi-Tab (`Wikipedia + example.com + YouTube`):** `457.9 MB` priv / `826.7 MB` WS (`10` procs, `11.23 s` CPU) vs Chrome `636.2 / 1203.3 MB` & Edge `767.6 / 1420.1 MB`.
-    - **Standalone binary:** **`1.03 MB`** (`1,075,200` bytes), `66–92 ms` cold window launch (`5.5–8.4×` faster). *(Optional Lite New Tab: `8.9 MB` WS / `14.9 MB` priv.)*
+    - **`example.com`:** **`75.5 MB` TaskMgr `PrivWS`** / `127.7 MB` priv (`6` procs, `2.41 s` CPU) vs Chrome `190.4 / 267.0 MB` (`15` procs) & Edge `285.0 / 441.7 MB` (`18` procs); `728 ms` cold load vs `717 / 903 ms`.
+    - **`Wikipedia`:** **`146.3 MB` `PrivWS`** / `201.3 MB` priv (`6` procs, `4.28 s` CPU) vs Chrome `265.4 / 378.8 MB` & Edge `335.4 / 494.4 MB`; `1225 ms` cold load vs `1740 / 1832 ms`.
+    - **`YouTube`:** **`329.2 MB` `PrivWS`** / `427.8 MB` priv (`8` procs, `11.86 s` CPU) vs Chrome `425.1 / 581.0 MB` & Edge `553.9 / 775.9 MB`; `2117 ms` cold load vs `11483 / 5601 ms` (`2/3`).
+    - **3-Tab Multi-Tab:** **`347.8 MB` `PrivWS`** / `453.7 MB` priv (`10` procs, `12.52 s` CPU) vs Chrome `464.2 / 635.9 MB` & Edge `538.9 / 759.9 MB`.
+    - **Idle New Tab (`about:blank`):** **`11.6 MB` `PrivWS`** / `14.4 MB` priv (`1` proc, `61.3 ms` launch) vs Chrome `188.3 MB` & Edge `289.2 MB`.
+    - **Reliability:** **`20/20`** fresh-profile stress runs (`0` stalls), **`10/10`** major-site smoke test, **`1.13 MB`** (`1,189,888` B) standalone binary.
 - **Extensions (Chrome MV2/MV3 & Firefox Add-ons)**
   - One-click download & install from the Chrome Web Store and Firefox Add-ons (AMO), or load unpacked extensions from disk. (When extensions were lazily disabled at WebView2 boot on a clean profile, installing one prompts a restart to activate.)
   - Origin-locked extension popup/options host window (`chrome-extension://`) and bundled optional **LumenBooster** MV3 starter extension (`action:install_sample_ext`).
@@ -42,7 +47,7 @@ A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first W
 | --- | --- |
 | `Ctrl+Shift+P` / `Ctrl+Space` | Open Command Palette |
 | `Ctrl+L` / `Ctrl+K` / Click Address Bar | Focus and select entire URL bar |
-| `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / Close tab (pinned protected) / Reopen closed tab |
+| `Ctrl+T` / `Ctrl+Shift+N` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / New Private tab / Close tab (pinned protected) / Reopen closed tab |
 | `Ctrl+M` | Mute / unmute active tab |
 | `Ctrl+Shift+D` | Add current page to Reading List |
 | `Ctrl+S` | Save current page HTML (with Mark-of-the-Web) |

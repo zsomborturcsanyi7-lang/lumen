@@ -13,7 +13,7 @@ use crate::theme::{blend, rgb};
 use super::anim::ease_out_cubic;
 use super::hit::{
     HoverTarget, ext_popup_visible_count, field_rect, palette_items, palette_rect,
-    shield_popup_rect, visible_bookmarks_count,
+    prompt_btn_rects, shield_popup_rect, visible_bookmarks_count,
 };
 use super::icons::{Icon, draw_icon};
 use super::{
@@ -22,6 +22,18 @@ use super::{
 };
 
 pub const SHIELD_ROW_COUNT: usize = 5;
+
+#[derive(Clone, Debug)]
+pub struct SecPrompt {
+    pub kind: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub allow_label: &'static str,
+    pub deny_label: &'static str,
+    pub allow_action: String,
+    pub deny_action: String,
+    pub is_danger: bool,
+}
 
 // First 4 items preserve standard test compatibility order.
 pub const MENU_ITEMS: [(Icon, &str); 16] = [
@@ -657,7 +669,60 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
             text_at(hdc, 14, h - 25, bw - 16, 20, hu, th.dim, false);
         }
 
+        paint_security_prompt(s, hdc, w, dpi);
+        super::chrome::paint_fullscreen_banner(s, hdc, w, dpi);
         paint_toast(s, hdc, w, h, dpi);
+    }
+}
+
+/// Floating host-owned prompt bar for permissions, external URI schemes, and risky downloads.
+pub unsafe fn paint_security_prompt(s: &State, hdc: HDC, w: i32, dpi: i32) {
+    let Some(ref p) = s.sec_prompt else {
+        return;
+    };
+    let th = s.theme;
+    let fonts = s.fonts_ref();
+    let top = s.top_h();
+    let btns = prompt_btn_rects(w, top, dpi);
+    let bw = sc(560, dpi).min((w - sc(32, dpi)).max(sc(300, dpi)));
+    let bx = (w - bw) / 2;
+    let by = top + sc(8, dpi);
+    let bh = sc(44, dpi);
+    let accent = if p.is_danger { th.danger } else { th.gold };
+    let text_right = if !p.allow_label.is_empty() { btns[1].0 - sc(10, dpi) } else { btns[0].0 - sc(10, dpi) };
+
+    unsafe {
+        fill_round_shadow(
+            hdc,
+            &RECT { left: bx, top: by, right: bx + bw, bottom: by + bh },
+            th.popup_bg,
+            blend(th.border, accent, 0.55),
+            12,
+        );
+        let icon = match p.kind {
+            "download" => Icon::Download,
+            "permission" => Icon::Lock,
+            _ => Icon::ShieldAlert,
+        };
+        draw_icon(hdc, icon, bx + sc(22, dpi), by + bh / 2, sc(18, dpi), accent);
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        text_at(hdc, bx + sc(38, dpi), by + sc(4, dpi), (text_right - bx - sc(38, dpi)).max(60), sc(18, dpi), &p.title, th.text, false);
+        SelectObject(hdc, fonts.ui_small as *mut c_void);
+        text_at(hdc, bx + sc(38, dpi), by + sc(22, dpi), (text_right - bx - sc(38, dpi)).max(60), sc(16, dpi), &p.detail, th.dim, false);
+
+        let deny_hov = s.hover_alpha(&HoverTarget::PromptBtn(0));
+        let dr = RECT { left: btns[0].0, top: btns[0].1, right: btns[0].2, bottom: btns[0].3 };
+        fill_round(hdc, &dr, blend(accent, th.text, deny_hov * 0.14), 8);
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        text_at(hdc, dr.left, dr.top, dr.right - dr.left, dr.bottom - dr.top, p.deny_label, rgb(16, 18, 22), true);
+
+        if !p.allow_label.is_empty() {
+            let ahov = s.hover_alpha(&HoverTarget::PromptBtn(1));
+            let ar = RECT { left: btns[1].0, top: btns[1].1, right: btns[1].2, bottom: btns[1].3 };
+            fill_round_border(hdc, &ar, blend(th.surface_hi, th.hover_bg, ahov), th.border, 1, 8);
+            SelectObject(hdc, fonts.ui as *mut c_void);
+            text_at(hdc, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, p.allow_label, th.text, true);
+        }
     }
 }
 
@@ -681,17 +746,18 @@ pub unsafe fn paint_shield_popup(s: &State, hdc: HDC, w: i32, dpi: i32, th_px: i
         host_slice(&tab.url)
     };
     let is_http_web = tab.url.starts_with("http");
-    let (sh_icon, sh_clr, sh_label) = if tab.status.starts_with("BLOCKED") {
-        (Icon::ShieldAlert, th.danger, "Blocked Unsafe Target")
-    } else if tab.security_warning.is_some() {
-        (Icon::ShieldAlert, th.gold, "Homograph Warning")
-    } else if tab.shield_paused {
-        (Icon::ShieldAlert, th.gold, "Shield Paused on Site")
-    } else if tab.url.starts_with("http://") {
-        (Icon::ShieldAlert, th.gold, "Unencrypted HTTP")
-    } else {
-        (Icon::ShieldCheck, th.green, "Protected & Isolated")
-    };
+    let (sh_icon, sh_clr, sh_label) =
+        if tab.status.starts_with("BLOCKED") || tab.security_warning.is_some() {
+            (Icon::ShieldAlert, th.danger, "Security Warning / Blocked")
+        } else if tab.shield_paused {
+            (Icon::ShieldAlert, th.gold, "Shield Paused on Site")
+        } else if tab.url.starts_with("http://") {
+            (Icon::ShieldAlert, th.gold, "Unencrypted HTTP")
+        } else if s.private_mode || tab.private {
+            (Icon::ShieldCheck, rgb(192, 132, 252), "Private & Isolated")
+        } else {
+            (Icon::ShieldCheck, th.green, "Protected & Isolated")
+        };
 
     unsafe {
         fill_round_shadow(hdc, &pr, th.popup_bg, th.border, 14);
@@ -898,8 +964,8 @@ pub unsafe fn paint_toast(s: &State, hdc: HDC, w: i32, h: i32, dpi: i32) {
     let fonts = s.fonts_ref();
     unsafe {
         SelectObject(hdc, fonts.ui_bold as *mut c_void);
-        let tw = (text_width(hdc, &s.toast_msg) + sc(52, dpi))
-            .clamp(sc(140, dpi), (w - sc(48, dpi)).max(sc(140, dpi)));
+        let tw = (text_width(hdc, &s.toast_msg) + sc(56, dpi))
+            .clamp(sc(160, dpi), (w - sc(36, dpi)).max(sc(160, dpi)));
         let th_h = sc(34, dpi);
         let tx = (w - tw) / 2;
         let ty = h - sc(48, dpi) + offset;

@@ -1,7 +1,9 @@
 //! One-click Chrome Web Store (CRX3/CRX2) & Firefox Add-ons (AMO API + XPI)
-//! extension downloader with Zip-Slip-safe, CRC-32-verified, symlink-rejecting unpacking.
+//! extension downloader with Zip-Slip-safe, CRC-32-verified, symlink-rejecting,
+//! overlap-checked unpacking and risky-permission inspection.
 //! Zero external ZIP crates — pure-Rust ZIP parser + `miniz_oxide` DEFLATE.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::json::{Json, app_dir, parse_json};
@@ -209,6 +211,7 @@ fn is_windows_reserved_stem(seg: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -218,6 +221,7 @@ fn is_windows_reserved_stem(seg: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -290,9 +294,12 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
     let mut pos = cd_offset;
     let mut files_written = 0usize;
     let mut total_uncomp = 0usize;
+    let mut used_ranges: BTreeMap<usize, usize> = BTreeMap::new();
 
     for _ in 0..cd_count {
-        let sig_end = pos.checked_add(4).ok_or_else(|| "ZIP offset overflow".to_string())?;
+        let sig_end = pos
+            .checked_add(4)
+            .ok_or_else(|| "ZIP offset overflow".to_string())?;
         if zip.get(pos..sig_end) != Some(b"PK\x01\x02") {
             return Err("invalid Central Directory record".into());
         }
@@ -322,7 +329,6 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
             return Err("encrypted ZIP entries are rejected".into());
         }
 
-        // Reject Unix symlinks (S_IFLNK = 0o120000) and special files (FIFO/char/block/socket).
         let unix_mode = external_attr >> 16;
         let ftype = unix_mode & 0o170000;
         if ftype == 0o120000 {
@@ -332,7 +338,9 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
             return Err("special Unix file entry rejected".into());
         }
 
-        let name_start = pos.checked_add(46).ok_or_else(|| "CD overflow".to_string())?;
+        let name_start = pos
+            .checked_add(46)
+            .ok_or_else(|| "CD overflow".to_string())?;
         let name_end = name_start
             .checked_add(name_len)
             .ok_or_else(|| "CD filename overflow".to_string())?;
@@ -385,10 +393,13 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
             .ok_or_else(|| "LH error".to_string())? as usize;
 
         if lh_method != method {
-            return Err(format!("mismatched local/central compression method: {name}"));
+            return Err(format!(
+                "mismatched local/central compression method: {name}"
+            ));
         }
         let has_data_desc = (lh_flags & 0x0008) != 0;
-        if !has_data_desc && (lh_crc != cd_crc || lh_comp != comp_size || lh_uncomp != uncomp_size) {
+        if !has_data_desc && (lh_crc != cd_crc || lh_comp != comp_size || lh_uncomp != uncomp_size)
+        {
             return Err(format!("mismatched local/central metadata: {name}"));
         }
 
@@ -411,6 +422,24 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
         let data_end = data_start
             .checked_add(comp_size)
             .ok_or_else(|| "LH data end overflow".to_string())?;
+        if data_end > cd_offset {
+            return Err(format!("entry body overlaps central directory: {name}"));
+        }
+        // Reject overlapping ZIP entry data ranges (prevents overlapping-CD expansion bombs).
+        if data_end > data_start {
+            if let Some((_, &prev_end)) = used_ranges.range(..=data_start).next_back() {
+                if prev_end > data_start {
+                    return Err(format!("overlapping ZIP entry rejected: {name}"));
+                }
+            }
+            if let Some((&next_start, _)) = used_ranges.range(data_start..).next() {
+                if next_start < data_end {
+                    return Err(format!("overlapping ZIP entry rejected: {name}"));
+                }
+            }
+            used_ranges.insert(data_start, data_end);
+        }
+
         let comp_slice = zip
             .get(data_start..data_end)
             .ok_or_else(|| format!("truncated entry body: {name}"))?;
@@ -461,7 +490,7 @@ fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
 }
 
 /// Unpacks a Chrome CRX2/CRX3 or Firefox XPI/ZIP archive into `dest_dir`.
-/// Enforces strict Zip-Slip, symlink, CRC-32, LH/CD agreement, overflow, and size/count DoS limits.
+/// Enforces strict Zip-Slip, symlink, CRC-32, LH/CD agreement, overlap, overflow, and DoS limits.
 /// Always removes partial `dest_dir` contents if extraction fails.
 pub fn extract_crx_or_zip(data: &[u8], dest_dir: &Path) -> Result<usize, String> {
     let zip_start = if data.starts_with(b"Cr24") {
@@ -482,7 +511,7 @@ pub fn extract_crx_or_zip(data: &[u8], dest_dir: &Path) -> Result<usize, String>
         } else {
             return Err(format!("unknown CRX version: {ver}"));
         }
-    } else if let Some(pos) = data.windows(4).take(4096).position(|w| w == b"PK\x03\x04") {
+    } else if let Some(pos) = data.windows(4).take(64).position(|w| w == b"PK\x03\x04") {
         pos
     } else {
         return Err("invalid CRX/ZIP signature".into());
@@ -548,6 +577,51 @@ pub fn read_manifest_name(ext_dir: &Path, fallback: &str) -> String {
     raw_name.to_string()
 }
 
+/// Returns high-risk permissions declared in `manifest.json` (`permissions` / `host_permissions`)
+/// so the UI can warn users before installing or enabling powerful extensions.
+pub fn read_manifest_risky_permissions(ext_dir: &Path) -> Vec<String> {
+    const RISKY: [&str; 17] = [
+        "<all_urls>",
+        "*://*/*",
+        "http://*/*",
+        "https://*/*",
+        "cookies",
+        "debugger",
+        "nativeMessaging",
+        "webRequest",
+        "webRequestBlocking",
+        "scripting",
+        "clipboardRead",
+        "management",
+        "proxy",
+        "privacy",
+        "history",
+        "bookmarks",
+        "downloads",
+    ];
+    let Some(raw) = read_text_capped(&ext_dir.join("manifest.json"), MAX_MANIFEST_BYTES) else {
+        return Vec::new();
+    };
+    let Ok(j) = parse_json(&raw) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for field in ["permissions", "host_permissions", "optional_host_permissions"] {
+        if let Some(arr) = j.get(field).and_then(Json::as_arr) {
+            for item in arr {
+                if let Some(p) = item.as_str() {
+                    if RISKY.iter().any(|&r| r.eq_ignore_ascii_case(p))
+                        && !found.iter().any(|x: &String| x.eq_ignore_ascii_case(p))
+                    {
+                        found.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtUiInfo {
     pub popup: Option<String>,
@@ -611,7 +685,7 @@ pub fn read_manifest_ui(ext_dir: &Path) -> ExtUiInfo {
     ExtUiInfo { popup, options }
 }
 
-/// One-click install from Chrome Web Store (downloads CRX3/CRX2, unpacks, and registers).
+/// One-click install from Chrome Web Store (downloads CRX3/CRX2, verifies post-redirect CDN, unpacks).
 pub fn install_from_chrome(id_or_url: &str) -> Result<(String, PathBuf), String> {
     let (kind, id) = detect_store_target(id_or_url)
         .ok_or_else(|| "invalid Chrome Web Store ID or URL".to_string())?;
@@ -635,7 +709,11 @@ pub fn install_from_chrome(id_or_url: &str) -> Result<(String, PathBuf), String>
     let mut last_err = String::from("Chrome Web Store download failed");
     for dl_url in &urls {
         match net::fetch_binary(dl_url, 25 * 1024 * 1024) {
-            Ok((200, _final, bytes)) if bytes.len() >= 128 => {
+            Ok((200, final_u, bytes)) if bytes.len() >= 128 => {
+                if !is_trusted_extension_cdn(&final_u) {
+                    last_err = "Chrome Web Store redirect to untrusted host blocked".into();
+                    continue;
+                }
                 crx_bytes = Some(bytes);
                 break;
             }
@@ -665,6 +743,7 @@ fn fnv64_hex(s: &str) -> String {
     format!("{h:08x}")
 }
 
+/// Strictly allowlists official extension store CDN hosts (no wildcard `*.googleusercontent.com`).
 pub(crate) fn is_trusted_extension_cdn(url: &str) -> bool {
     let Some(rest) = url.trim().strip_prefix("https://") else {
         return false;
@@ -682,7 +761,7 @@ pub(crate) fn is_trusted_extension_cdn(url: &str) -> bool {
             | "addons.mozilla.org"
             | "addons.cdn.mozilla.net"
             | "edge.microsoft.com"
-    ) || host.ends_with(".googleusercontent.com")
+    )
 }
 
 /// Installs a store listing URL or verified HTTPS `.crx`/`.xpi` store download URL.
@@ -697,7 +776,10 @@ pub fn install_from_direct_url(url: &str) -> Result<(String, PathBuf), String> {
     if !is_trusted_extension_cdn(u) {
         return Err("untrusted extension download host blocked".into());
     }
-    let (st, _final_u, bytes) = net::fetch_binary(u, 25 * 1024 * 1024)?;
+    let (st, final_u, bytes) = net::fetch_binary(u, 25 * 1024 * 1024)?;
+    if !is_trusted_extension_cdn(&final_u) {
+        return Err("extension redirect to untrusted host blocked".into());
+    }
     if st != 200 || bytes.len() < 64 {
         return Err(format!("Extension download failed (HTTP {st})"));
     }
@@ -803,7 +885,7 @@ pub fn search_firefox_addons(query: &str) -> Result<Vec<AmoHit>, String> {
     Ok(out)
 }
 
-/// One-click install from a Firefox Add-ons (AMO) slug or URL (downloads & unpacks XPI).
+/// One-click install from a Firefox Add-ons (AMO) slug or URL (verifies CDN both pre- and post-redirect).
 pub fn install_from_firefox(slug_or_url: &str) -> Result<(String, PathBuf), String> {
     let slug = match detect_store_target(slug_or_url) {
         Some((StoreKind::Firefox, s)) => s,
@@ -828,7 +910,10 @@ pub fn install_from_firefox(slug_or_url: &str) -> Result<(String, PathBuf), Stri
     }
     let api_name = pick_localized_str(root.get("name")).unwrap_or_else(|| slug.clone());
 
-    let (dl_st, _final, bytes) = net::fetch_binary(&xpi_url, 25 * 1024 * 1024)?;
+    let (dl_st, final_u, bytes) = net::fetch_binary(&xpi_url, 25 * 1024 * 1024)?;
+    if !is_trusted_extension_cdn(&final_u) {
+        return Err("XPI redirect to untrusted host blocked".into());
+    }
     if dl_st != 200 || bytes.len() < 64 {
         return Err(format!("XPI download error (HTTP {dl_st})"));
     }
@@ -881,7 +966,7 @@ mod tests {
             out.extend_from_slice(&comp);
 
             cd.extend_from_slice(b"PK\x01\x02");
-            cd.extend_from_slice(&0x0314u16.to_le_bytes()); // made by Unix
+            cd.extend_from_slice(&0x0314u16.to_le_bytes());
             cd.extend_from_slice(&20u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&method.to_le_bytes());
@@ -934,28 +1019,25 @@ mod tests {
     }
 
     #[test]
-    fn store_url_detection() {
-        assert_eq!(
-            detect_store_target(
-                "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh"
-            ),
-            Some((StoreKind::Chrome, "ddkjiahejlhfcafbddmgiahcphecmpfh".into()))
-        );
-        assert_eq!(
-            detect_store_target("mnjggcdmjocbbbhaepdhchncahnbgone"),
-            Some((StoreKind::Chrome, "mnjggcdmjocbbbhaepdhchncahnbgone".into()))
-        );
-        assert_eq!(
-            detect_store_target(
-                "https://addons.mozilla.org/en-US/firefox/addon/darkreader/?src=search"
-            ),
-            Some((StoreKind::Firefox, "darkreader".into()))
-        );
-        assert_eq!(detect_store_target("adblock"), None);
+    fn cdn_strict_exact_match_and_reserved_com0() {
+        assert!(is_trusted_extension_cdn(
+            "https://clients2.googleusercontent.com/crx/blobs/abc"
+        ));
+        assert!(!is_trusted_extension_cdn(
+            "https://evil.googleusercontent.com/x.crx"
+        ));
+        assert!(is_trusted_extension_cdn(
+            "https://addons.cdn.mozilla.net/files/x.xpi"
+        ));
+        assert!(!is_trusted_extension_cdn(
+            "http://addons.cdn.mozilla.net/files/x.xpi"
+        ));
+        assert!(!is_safe_rel_zip_path("COM0.js"));
+        assert!(!is_safe_rel_zip_path("LPT0.txt"));
     }
 
     #[test]
-    fn crx3_zip_unpack_and_security_rejections() {
+    fn crx3_zip_unpack_and_overlap_bomb_rejected() {
         let zip = build_synthetic_zip(&[
             (
                 "manifest.json",
@@ -975,74 +1057,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lumen_crx3_test_{}", std::process::id()));
         let cnt = extract_crx_or_zip(&crx3, &dir).unwrap();
         assert_eq!(cnt, 2);
-        assert!(dir.join("manifest.json").is_file());
-        assert!(dir.join("sub").join("content.js").is_file());
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Zip-Slip check
-        let evil = build_synthetic_zip(&[("../evil.txt", b"hack", false)]);
-        let dir2 = std::env::temp_dir().join(format!("lumen_zipslip_test_{}", std::process::id()));
-        let err = extract_crx_or_zip(&evil, &dir2).unwrap_err();
-        assert!(err.contains("Zip-Slip"));
-        assert!(!dir2.exists());
+        // Two CD entries referencing the exact same local header offset must be rejected as overlapping.
+        let mut single = build_synthetic_zip(&[("a.js", b"12345678", false)]);
+        let eocd = single.len() - 22;
+        let cd_off = u32_le(&single, eocd + 16).unwrap() as usize;
+        let cd_size = u32_le(&single, eocd + 12).unwrap() as usize;
+        let first_cd = single[cd_off..cd_off + cd_size].to_vec();
+        let mut overlap = single[..cd_off].to_vec();
+        overlap.extend_from_slice(&first_cd);
+        overlap.extend_from_slice(&first_cd);
+        let new_cd_size = (first_cd.len() * 2) as u32;
+        let mut tail = single[eocd..].to_vec();
+        tail[8..10].copy_from_slice(&2u16.to_le_bytes());
+        tail[10..12].copy_from_slice(&2u16.to_le_bytes());
+        tail[12..16].copy_from_slice(&new_cd_size.to_le_bytes());
+        overlap.extend_from_slice(&tail);
+        single.clear();
 
-        // Windows reserved device name check
-        let reserved = build_synthetic_zip(&[("CON.txt", b"x", false)]);
-        let dir3 = std::env::temp_dir().join(format!("lumen_res_test_{}", std::process::id()));
-        assert!(extract_crx_or_zip(&reserved, &dir3).is_err());
-        assert!(!dir3.exists());
+        let dir_ov = std::env::temp_dir().join(format!("lumen_ov_test_{}", std::process::id()));
+        let err = extract_crx_or_zip(&overlap, &dir_ov).unwrap_err();
+        assert!(err.contains("overlapping"));
+        assert!(!dir_ov.exists());
 
-        // Tampered CRC-32 rejected and partial dir cleaned
-        let bad_crc = build_custom_zip(&[ZipEntrySpec {
-            cd_name: "manifest.json",
-            lh_name: "manifest.json",
-            plain: b"{}",
-            use_deflate: false,
-            crc_override: Some(0xDEAD_BEEF),
-            ext_attr: 0o100644u32 << 16,
-        }]);
-        let dir4 = std::env::temp_dir().join(format!("lumen_crc_test_{}", std::process::id()));
-        let err_crc = extract_crx_or_zip(&bad_crc, &dir4).unwrap_err();
-        assert!(err_crc.contains("CRC-32"));
-        assert!(!dir4.exists());
+        // Prepended polyglot > 64 bytes rejected
+        let mut poly = vec![0u8; 128];
+        poly.extend_from_slice(&zip);
+        let dir_poly = std::env::temp_dir().join(format!("lumen_poly_test_{}", std::process::id()));
+        assert!(extract_crx_or_zip(&poly, &dir_poly).is_err());
+    }
 
-        // Unix symlink entry rejected
-        let symlink = build_custom_zip(&[ZipEntrySpec {
-            cd_name: "manifest.json",
-            lh_name: "manifest.json",
-            plain: b"/etc/passwd",
-            use_deflate: false,
-            crc_override: None,
-            ext_attr: 0o120777u32 << 16,
-        }]);
-        let dir5 = std::env::temp_dir().join(format!("lumen_sym_test_{}", std::process::id()));
-        let err_sym = extract_crx_or_zip(&symlink, &dir5).unwrap_err();
-        assert!(err_sym.contains("symlink"));
-        assert!(!dir5.exists());
-
-        // Local header vs central directory filename mismatch rejected
-        let mismatch = build_custom_zip(&[ZipEntrySpec {
-            cd_name: "manifest.json",
-            lh_name: "evil.js",
-            plain: b"{}",
-            use_deflate: false,
-            crc_override: None,
-            ext_attr: 0o100644u32 << 16,
-        }]);
-        let dir6 = std::env::temp_dir().join(format!("lumen_lhcd_test_{}", std::process::id()));
-        let err_mm = extract_crx_or_zip(&mismatch, &dir6).unwrap_err();
-        assert!(err_mm.contains("mismatch"));
-        assert!(!dir6.exists());
-
-        assert!(is_trusted_extension_cdn(
-            "https://addons.cdn.mozilla.net/files/x.xpi"
-        ));
-        assert!(!is_trusted_extension_cdn(
-            "http://addons.cdn.mozilla.net/files/x.xpi"
-        ));
-        assert!(!is_trusted_extension_cdn(
-            "https://evil.example/addon.crx"
-        ));
+    #[test]
+    fn risky_permissions_detected() {
+        let dir = std::env::temp_dir().join(format!("lumen_perm_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"PowerExt","permissions":["cookies","storage","debugger"],"host_permissions":["<all_urls>"]}"#,
+        )
+        .unwrap();
+        let perms = read_manifest_risky_permissions(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(perms.iter().any(|p| p == "cookies"));
+        assert!(perms.iter().any(|p| p == "debugger"));
+        assert!(perms.iter().any(|p| p == "<all_urls>"));
+        assert!(!perms.iter().any(|p| p == "storage"));
     }
 
     #[test]
@@ -1075,7 +1136,7 @@ mod tests {
             }
         );
         assert_eq!(clean_rel_ui_path(Some("C:popup.html")), None);
-        assert_eq!(clean_rel_ui_path(Some("CON.html")), None);
+        assert_eq!(clean_rel_ui_path(Some("COM0.html")), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

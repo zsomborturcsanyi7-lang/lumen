@@ -110,6 +110,10 @@ pub struct InternalStats<'a> {
     pub reading_count: usize,
     pub bookmarks_count: usize,
     pub history_count: usize,
+    pub gpu_sandbox_oop: bool,
+    pub threat_db_entries: usize,
+    pub private_mode: bool,
+    pub downloads_count: usize,
 }
 
 pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) -> Document {
@@ -381,12 +385,38 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
                 Some("(detects mixed-script & Punycode lookalike domains)"),
             ));
             doc.blocks.push(action_row(
+                if stats.gpu_sandbox_oop {
+                    "Security Profile: Hardened Sandbox (OOP GPU) — click to switch to Ultra-Light (In-Proc GPU)"
+                } else {
+                    "Security Profile: Ultra-Light (In-Proc GPU) — click to switch to Hardened Sandbox (OOP GPU)"
+                },
+                "action:toggle_gpu_sandbox",
+                Some("(OOP GPU isolates WebGL/video bugs outside broker: +36–46 MB Priv, +29–40 MB PrivWS, +1 proc, -46..-82 ms CTRL; applies on restart)"),
+            ));
+            doc.blocks.push(action_row(
+                if stats.private_mode {
+                    "Private Mode: [Active] — open another Private tab"
+                } else {
+                    "Open Private Mode Tab (Ctrl+Shift+N)"
+                },
+                "action:new_private_tab",
+                Some("(ephemeral browsing: zero history/session/download log writes)"),
+            ));
+            doc.blocks.push(para(&format!(
+                "Offline Threat DB (threat_db.bin): {}",
+                if stats.threat_db_entries > 0 {
+                    format!("{} hashed host entries loaded (zero automatic network calls)", stats.threat_db_entries)
+                } else {
+                    "not installed (place threat_db.bin in app data dir for offline phishing/malware blocking; zero telemetry)".into()
+                }
+            )));
+            doc.blocks.push(action_row(
                 "Clear All Cookies & Cache",
                 "action:clear_cookies",
                 Some("(clears Lite & active Pro cookies plus cached responses)"),
             ));
             doc.blocks.push(action_row(
-                "Clear All Site Data (History + Cookies + Cache)",
+                "Clear All Browsing Data (History, Cookies, Cache, Session & Downloads)",
                 "action:clear_all_site_data",
                 None,
             ));
@@ -421,22 +451,34 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
             let dls = store::downloads();
             if dls.is_empty() {
                 doc.blocks.push(para(
-                    "No downloaded files yet. Downloads are saved directly to your Windows Downloads folder.",
+                    "No downloaded files yet. Downloads are saved directly to your Windows Downloads folder with Mark-of-the-Web (ZoneId=3).",
                 ));
             } else {
                 doc.blocks.push(para(&format!(
-                    "Total {} downloaded file(s) in your Downloads folder:",
+                    "Total {} downloaded file(s) in your Downloads folder (executable & double-extension files are flagged):",
                     dls.len()
                 )));
+                doc.blocks.push(action_row(
+                    "Clear downloads list",
+                    "action:clear_downloads",
+                    Some("(removes entries from Lumen only; files on disk remain)"),
+                ));
                 doc.blocks.push(Block {
                     kind: Kind::HorizontalRule,
                     ..Default::default()
                 });
                 for d in dls.into_iter().rev() {
+                    let badge = if crate::security::has_double_extension(&d.filename) {
+                        "[HIGH RISK · double ext] "
+                    } else if crate::security::is_dangerous_download_ext(&d.filename) {
+                        "[RISK · executable] "
+                    } else {
+                        "[OK] "
+                    };
                     doc.blocks.push(Block {
                         spans: vec![
                             Span {
-                                text: format!("{}  ({} KB) — ", d.filename, d.size_kb),
+                                text: format!("{badge}{}  ({} KB) — ", d.filename, d.size_kb),
                                 bold: true,
                                 ..Default::default()
                             },
@@ -618,9 +660,28 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
 
             doc.blocks.push(heading(2, "Real-Time Memory, EcoQoS & Display"));
             doc.blocks.push(para(&format!(
-                "Working Set RAM: {:.1} MB  ·  Private: {:.1} MB  ·  Processes: {}  ·  EcoQoS throttled: {}  ·  Trims: {}  ·  DPI: {} ({}%)",
+                "TaskMgr Memory (Private WS): {:.1} MB  ·  Private Commit: {:.1} MB  ·  Processes: {}  ·  EcoQoS throttled: {}  ·  Trims: {}  ·  DPI: {} ({}%)",
                 stats.ram_ws_mb, stats.ram_priv_mb, stats.ram_procs, stats.eco_procs, stats.rt_trims, stats.dpi, (stats.dpi * 100 + 48) / 96
             )));
+            doc.blocks.push(action_row(
+                "Switch Active Tab to Lite Mode (~10–25 MB vs ~130–210 MB Pro on static docs)",
+                "action:switch_to_lite",
+                Some("(keeps Pro as default for full compatibility; 1-click switch per tab)"),
+            ));
+            doc.blocks.push(action_row(
+                if stats.gpu_sandbox_oop {
+                    "Security Profile: Hardened Sandbox (OOP GPU) [Active — click for Ultra-Light]"
+                } else {
+                    "Security Profile: Ultra-Light (In-Proc GPU) [Active — click for Hardened OOP GPU]"
+                },
+                "action:toggle_gpu_sandbox",
+                Some("(applies on restart; OOP GPU = +36–46 MB Priv / +29–40 MB PrivWS / +1 proc / -46..-82 ms CTRL)"),
+            ));
+            doc.blocks.push(action_row(
+                "Open Private Mode Tab (Ctrl+Shift+N)",
+                "action:new_private_tab",
+                Some("(zero history/session persistence)"),
+            ));
 
             doc.blocks.push(heading(2, "Engine Mode (Pro Default & Optional Lite)"));
             let policies = [
@@ -826,18 +887,27 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
             doc.blocks.push(heading(2, "Cache & Privacy"));
             let (pc, pb, ic, ib) = crate::cache::stats();
             doc.blocks.push(para(&format!(
-                "Lite memory cache: {pc} page(s) ({} KB) and {ic} image(s) ({} KB)  ·  History: {}  ·  Bookmarks: {}  ·  Reading List: {}.",
+                "Lite memory cache: {pc} page(s) ({} KB) and {ic} image(s) ({} KB)  ·  History: {}  ·  Bookmarks: {}  ·  Reading List: {}  ·  Downloads: {}.",
                 pb / 1024,
                 ib / 1024,
                 stats.history_count,
                 stats.bookmarks_count,
                 stats.reading_count,
+                stats.downloads_count,
             )));
             doc.blocks.push(action_row(
                 "Clear all cookies & Lite cache",
                 "action:clear_cookies",
                 None,
             ));
+            doc.blocks.push(action_row(
+                "Clear All Browsing Data (History, Cookies, Cache, Session & Downloads)",
+                "action:clear_all_site_data",
+                None,
+            ));
+        }
+        "warning" => {
+            doc.title = "Blocked for Safety".into();
         }
         "welcome" => {
             doc.title = "Welcome to Lumen".into();

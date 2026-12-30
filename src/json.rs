@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_DEPTH: usize = 64;
+const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NODES: usize = 100_000;
+const MAX_STRING_BYTES: usize = 512 * 1024;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +67,7 @@ struct Parser<'a> {
     b: &'a [u8],
     i: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -74,8 +78,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
+    fn bump_node(&mut self) -> Result<(), String> {
+        self.nodes += 1;
+        if self.nodes > MAX_NODES {
+            return Err("JSON node limit exceeded".into());
+        }
+        Ok(())
+    }
+
     fn value(&mut self) -> Result<Json, String> {
         self.skip();
+        self.bump_node()?;
         if self.i >= self.b.len() {
             return Err("unexpected end of JSON".into());
         }
@@ -120,13 +134,53 @@ impl<'a> Parser<'a> {
 
     fn string(&mut self) -> Result<String, String> {
         self.i += 1; // opening quote
-        let mut raw: Vec<u8> = Vec::new();
+        let fast_start = self.i;
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            if c == b'"' {
+                let len = self.i - fast_start;
+                if len > MAX_STRING_BYTES {
+                    return Err("JSON string too large".into());
+                }
+                let s = std::str::from_utf8(&self.b[fast_start..self.i])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                self.i += 1;
+                return Ok(s.to_owned());
+            }
+            if c == b'\\' {
+                break;
+            }
+            if c < 0x20 {
+                return Err("unescaped control character in JSON string".into());
+            }
+            self.i += 1;
+        }
+        if self.i >= self.b.len() {
+            return Err("unterminated string".into());
+        }
+
+        let init_len = self.i - fast_start;
+        if init_len > MAX_STRING_BYTES {
+            return Err("JSON string too large".into());
+        }
+        let mut raw: Vec<u8> = Vec::with_capacity(init_len + 16);
+        raw.extend_from_slice(&self.b[fast_start..self.i]);
         while self.i < self.b.len() {
             let start = self.i;
-            while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' {
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                if c == b'"' || c == b'\\' {
+                    break;
+                }
+                if c < 0x20 {
+                    return Err("unescaped control character in JSON string".into());
+                }
                 self.i += 1;
             }
             if self.i > start {
+                if raw.len().saturating_add(self.i - start) > MAX_STRING_BYTES {
+                    return Err("JSON string too large".into());
+                }
                 raw.extend_from_slice(&self.b[start..self.i]);
             }
             if self.i >= self.b.len() {
@@ -135,7 +189,8 @@ impl<'a> Parser<'a> {
             let c = self.b[self.i];
             self.i += 1;
             if c == b'"' {
-                return Ok(String::from_utf8_lossy(&raw).into_owned());
+                return String::from_utf8(raw)
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string());
             }
             if self.i >= self.b.len() {
                 return Err("truncated escape sequence".into());
@@ -183,9 +238,16 @@ impl<'a> Parser<'a> {
                         char::from_u32(u1 as u32).unwrap_or('\u{fffd}')
                     };
                     let mut buf = [0u8; 4];
-                    raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    let enc = ch.encode_utf8(&mut buf).as_bytes();
+                    if raw.len().saturating_add(enc.len()) > MAX_STRING_BYTES {
+                        return Err("JSON string too large".into());
+                    }
+                    raw.extend_from_slice(enc);
                 }
-                _ => raw.push(e),
+                _ => return Err("invalid escape sequence".into()),
+            }
+            if raw.len() > MAX_STRING_BYTES {
+                return Err("JSON string too large".into());
             }
         }
         Err("unterminated string".into())
@@ -193,11 +255,46 @@ impl<'a> Parser<'a> {
 
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
-        while self.i < self.b.len()
-            && (self.b[self.i].is_ascii_digit()
-                || matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E'))
-        {
+        if self.i < self.b.len() && self.b[self.i] == b'-' {
             self.i += 1;
+        }
+        if self.i >= self.b.len() {
+            return Err("invalid number".into());
+        }
+        if self.b[self.i] == b'0' {
+            self.i += 1;
+            if self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                return Err("leading zero in JSON number".into());
+            }
+        } else if self.b[self.i].is_ascii_digit() {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        } else {
+            return Err("invalid number".into());
+        }
+        if self.i < self.b.len() && self.b[self.i] == b'.' {
+            self.i += 1;
+            let frac_start = self.i;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == frac_start {
+                return Err("missing fraction digits in JSON number".into());
+            }
+        }
+        if self.i < self.b.len() && matches!(self.b[self.i], b'e' | b'E') {
+            self.i += 1;
+            if self.i < self.b.len() && matches!(self.b[self.i], b'+' | b'-') {
+                self.i += 1;
+            }
+            let exp_start = self.i;
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.i == exp_start {
+                return Err("missing exponent digits in JSON number".into());
+            }
         }
         let s = std::str::from_utf8(&self.b[start..self.i])
             .map_err(|_| "invalid number".to_string())?;
@@ -277,18 +374,30 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn parse_json(s: &str) -> Result<Json, String> {
+pub(crate) fn parse_json_bounded(s: &str, max_bytes: usize) -> Result<Json, String> {
+    if s.len() > max_bytes {
+        return Err("JSON input too large".into());
+    }
     let mut b = s.as_bytes();
     if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
         b = &b[3..];
     }
-    let mut p = Parser { b, i: 0, depth: 0 };
+    let mut p = Parser {
+        b,
+        i: 0,
+        depth: 0,
+        nodes: 0,
+    };
     let val = p.value()?;
     p.skip();
     if p.i != p.b.len() {
         return Err("trailing data after JSON value".into());
     }
     Ok(val)
+}
+
+pub(crate) fn parse_json(s: &str) -> Result<Json, String> {
+    parse_json_bounded(s, MAX_JSON_BYTES)
 }
 
 pub(crate) fn json_escape_str(s: &str) -> String {
@@ -324,8 +433,8 @@ pub(crate) fn json_escape_str(s: &str) -> String {
     out
 }
 
-/// Atomically writes `data` to `path` via a unique sibling `.tmp` file + rename.
-/// On Windows, retries transient sharing violations briefly and always removes `.tmp` on failure.
+/// Atomically writes `data` to `path` via a short unique sibling `.tmp` file,
+/// `sync_data()`, and rename with Windows sharing-violation backoff.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -334,11 +443,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("lumen");
-    let tmp_name = format!(".{base_name}.{pid}.{seq}.tmp");
+    let tmp_name = format!(".lumen.{pid}.{seq}.tmp");
     let tmp_path = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
         _ => PathBuf::from(tmp_name),
@@ -347,21 +452,26 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     {
         let mut f = std::fs::File::create(&tmp_path)
             .map_err(|e| format!("temp create error: {e}"))?;
-        if let Err(e) = f.write_all(data).and_then(|()| f.flush()) {
+        if let Err(e) = f
+            .write_all(data)
+            .and_then(|()| f.flush())
+            .and_then(|()| f.sync_data())
+        {
             drop(f);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("temp write error: {e}"));
         }
     }
 
+    const BACKOFF_MS: [u64; 4] = [2, 5, 10, 20];
     let mut last_err = None;
-    for attempt in 0..3 {
+    for attempt in 0..=BACKOFF_MS.len() {
         match std::fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                if attempt < BACKOFF_MS.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
                 }
             }
         }
@@ -375,6 +485,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 
 pub fn app_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("lumen")
@@ -389,11 +500,15 @@ mod tests {
         let j = parse_json("{\"a\":[1,2,{\"b\":\"x\"}],\"c\":true}").unwrap();
         assert_eq!(j.get("a").and_then(Json::as_arr).unwrap().len(), 3);
         assert_eq!(j.get("c"), Some(&Json::Bool(true)));
+        assert_eq!(
+            parse_json("\"plain utf8 áéíóöőúüű\"").unwrap().as_str(),
+            Some("plain utf8 áéíóöőúüű")
+        );
         assert_eq!(json_escape_str("a\"b\nc\x07"), "\"a\\\"b\\nc\\u0007\"");
     }
 
     #[test]
-    fn json_depth_limit_and_safety() {
+    fn json_depth_node_and_rfc_safety() {
         let deep_arr = format!("{}{}", "[".repeat(MAX_DEPTH + 1), "]".repeat(MAX_DEPTH + 1));
         assert!(parse_json(&deep_arr).is_err());
 
@@ -407,13 +522,31 @@ mod tests {
         let ok_arr = format!("{}1{}", "[".repeat(16), "]".repeat(16));
         assert!(parse_json(&ok_arr).is_ok());
 
-        // Trailing garbage rejected, surrogate pair decoded, non-finite number rejected
+        // Size & node caps prevent amplification DoS.
+        assert!(parse_json_bounded("[1,2,3]", 4).is_err());
+        let mut flat = String::with_capacity(MAX_NODES * 2 + 4);
+        flat.push('[');
+        for i in 0..=MAX_NODES {
+            if i > 0 {
+                flat.push(',');
+            }
+            flat.push('0');
+        }
+        flat.push(']');
+        assert!(parse_json(&flat).is_err());
+
+        // Trailing garbage, raw control chars, and invalid RFC numbers rejected.
         assert!(parse_json("{\"a\":1} junk").is_err());
+        assert!(parse_json("\"bad\nline\"").is_err());
+        assert!(parse_json("\"bad\\q\"").is_err());
+        for bad_num in ["01", ".5", "1.", "+1", "1e", "1e999", "-"] {
+            assert!(parse_json(bad_num).is_err(), "accepted bad num: {bad_num}");
+        }
+        assert!(parse_json("-0.25e+2").is_ok());
         assert_eq!(
             parse_json("\"\\uD83D\\uDE00\"").unwrap().as_str(),
             Some("😀")
         );
-        assert!(parse_json("1e999").is_err());
         assert_eq!(Json::Num(-1.0).as_u32(), None);
     }
 
@@ -426,11 +559,7 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"first");
         write_atomic(&p, b"second_longer_payload").unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"second_longer_payload");
-        // Ensure no leftover .tmp files
-        let entries: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .collect();
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

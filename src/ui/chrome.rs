@@ -59,13 +59,19 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
 
     unsafe {
         // 1) TAB STRIP + TOP-LEFT EMBLEM + INTEGRATED WINDOW CONTROLS
-        fill_rect(hdc, &RECT { left: 0, top: 0, right: w, bottom: th_px }, th.tabs_bg);
+        let is_priv = s.private_mode || s.tabs[s.active].private;
+        let strip_bg = if is_priv {
+            blend(th.tabs_bg, rgb(120, 68, 210), 0.16)
+        } else {
+            th.tabs_bg
+        };
+        fill_rect(hdc, &RECT { left: 0, top: 0, right: w, bottom: th_px }, strip_bg);
         let brand_hov = s.hover_alpha(&HoverTarget::Button(43));
         if brand_hov > 0.01 {
             fill_round(
                 hdc,
                 &RECT { left: 4, top: 3, right: sc(40, dpi), bottom: th_px - 3 },
-                blend(th.tabs_bg, th.hover_bg, brand_hov),
+                blend(strip_bg, th.hover_bg, brand_hov),
                 9,
             );
         }
@@ -75,9 +81,19 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             th_px / 2,
             super::golden(th_px) / 2,
             th.accent_idx,
-            th.accent,
-            th.accent_deep,
+            if is_priv { rgb(168, 85, 247) } else { th.accent },
+            if is_priv { rgb(107, 33, 168) } else { th.accent_deep },
         );
+        if is_priv {
+            draw_status_dot(
+                hdc,
+                sc(32, dpi) as f32,
+                (th_px / 2 + sc(7, dpi)) as f32,
+                3.2,
+                rgb(192, 132, 252),
+                strip_bg,
+            );
+        }
 
         for (i, t) in s.tabs.iter().enumerate() {
             let (left, tw) = tab_span(&s.tabs, i, w, dpi);
@@ -449,20 +465,18 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 13,
             );
         }
-        let (badge_icon, badge_clr, dot_clr) = if tab_ref.status.starts_with("BLOCKED") {
-            (Icon::ShieldAlert, th.danger, Some(th.danger))
-        } else if tab_ref.security_warning.is_some()
-            || tab_ref.shield_paused
-            || url.starts_with("http://")
-        {
-            (Icon::ShieldAlert, th.gold, Some(th.gold))
-        } else if url.starts_with("https://") {
-            (Icon::ShieldCheck, th.green, Some(th.green))
-        } else if url.starts_with("lumen://") || tab_ref.is_new_tab() {
-            (Icon::ShieldCheck, th.accent, None)
-        } else {
-            (Icon::Shield, th.dim, None)
-        };
+        let (badge_icon, badge_clr, dot_clr) =
+            if tab_ref.status.starts_with("BLOCKED") || tab_ref.security_warning.is_some() {
+                (Icon::ShieldAlert, th.danger, Some(th.danger))
+            } else if tab_ref.shield_paused || url.starts_with("http://") {
+                (Icon::ShieldAlert, th.gold, Some(th.gold))
+            } else if url.starts_with("https://") {
+                (Icon::ShieldCheck, th.green, Some(th.green))
+            } else if url.starts_with("lumen://") || tab_ref.is_new_tab() {
+                (Icon::ShieldCheck, th.accent, None)
+            } else {
+                (Icon::Shield, th.dim, None)
+            };
         let scx = (sb0 + sb2) / 2;
         let scy = (sb1 + sb3) / 2;
         draw_icon(
@@ -768,7 +782,9 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         };
         let signed = s.google_session_active;
         let pr_hov = if s.profile_open { 1.0 } else { s.hover_alpha(&HoverTarget::Button(14)) };
-        let p_fill = if signed {
+        let p_fill = if is_priv {
+            blend(rgb(107, 33, 168), rgb(147, 51, 234), pr_hov)
+        } else if signed {
             blend(th.accent, th.accent_deep, pr_hov * 0.3)
         } else {
             blend(th.accent_deep, th.accent, pr_hov)
@@ -788,11 +804,17 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         );
         draw_icon(
             hdc,
-            if signed { Icon::Check } else { Icon::User },
+            if is_priv {
+                Icon::ShieldCheck
+            } else if signed {
+                Icon::Check
+            } else {
+                Icon::User
+            },
             pr.left + 4 + av_sz / 2,
             pr.top + 4 + av_sz / 2,
             super::golden(av_sz),
-            rgb(26, 115, 232),
+            if is_priv { rgb(107, 33, 168) } else { rgb(26, 115, 232) },
         );
         SelectObject(hdc, fonts.ui_small as *mut c_void);
         text_at(
@@ -801,7 +823,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             pr.top + 4,
             pr.right - (pr.left + 4 + av_sz + sc(6, dpi)),
             av_sz,
-            if signed { "Acct" } else { "Sign" },
+            if is_priv { "Priv" } else if signed { "Acct" } else { "Sign" },
             rgb(255, 255, 255),
             true,
         );
@@ -936,12 +958,11 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             ram_clr,
         );
         let mut ram_buf = [0u8; 32];
-        let ram_n = if s.wv.is_booted() && s.ram_ws_mb > 0.1 {
-            s.ram_ws_mb.round() as u64
+        let ram_lbl = if s.ram_ws_mb >= 0.05 {
+            fmt_suffix_u64(&mut ram_buf, s.ram_ws_mb.round() as u64, b" MB")
         } else {
-            s.ram_ws_mb.max(6.0).round() as u64
+            "— MB"
         };
-        let ram_lbl = fmt_suffix_u64(&mut ram_buf, ram_n, b" MB");
         text_at(
             hdc,
             ram_rect.left + sc(22, dpi),
@@ -1049,5 +1070,27 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             false,
         );
         hline(hdc, 0, top - 1, w, th.border);
+    }
+}
+
+/// Persistent high-contrast anti-spoof origin banner while a page is in fullscreen mode.
+pub unsafe fn paint_fullscreen_banner(s: &State, hdc: HDC, w: i32, dpi: i32) {
+    let Some(ref origin) = s.fullscreen_origin else {
+        return;
+    };
+    let th = s.theme;
+    let fonts = s.fonts_ref();
+    let msg = format!("{origin}  —  Press Esc to exit fullscreen");
+    unsafe {
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        let bw = (text_width(hdc, &msg) + sc(48, dpi))
+            .clamp(sc(240, dpi), (w - sc(32, dpi)).max(sc(240, dpi)));
+        let bh = sc(32, dpi);
+        let bx = (w - bw) / 2;
+        let by = s.top_h() + sc(10, dpi);
+        let br = RECT { left: bx, top: by, right: bx + bw, bottom: by + bh };
+        super::fill_round_shadow(hdc, &br, rgb(22, 24, 30), th.accent, 16);
+        draw_icon(hdc, Icon::Lock, bx + sc(18, dpi), by + bh / 2, sc(13, dpi), th.green);
+        text_at(hdc, bx + sc(30, dpi), by, bw - sc(40, dpi), bh, &msg, rgb(245, 247, 252), false);
     }
 }
