@@ -30,6 +30,32 @@ const MEMORY_PRIORITY_VERY_LOW: u32 = 1;
 const MEMORY_PRIORITY_NORMAL: u32 = 5;
 const EXECUTION_SPEED_MASK: u32 = 1;
 
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    #[inline]
+    fn from_raw(h: HANDLE) -> Option<Self> {
+        if h.is_null() || h as isize == -1 {
+            None
+        } else {
+            Some(Self(h))
+        }
+    }
+
+    #[inline]
+    fn as_raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 as isize != -1 {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 #[repr(C)]
 struct UnicodeString {
     length: u16,
@@ -119,6 +145,7 @@ static GLOBAL_MEM_STATUS: OnceLock<Option<FnGlobalMemoryStatusEx>> = OnceLock::n
 static CPU_HIST: OnceLock<Mutex<HashMap<u32, (u64, Instant)>>> = OnceLock::new();
 static ROLE_CACHE: OnceLock<Mutex<HashMap<u32, ProcRole>>> = OnceLock::new();
 static TRIM_COOLDOWN: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
+static POLICY_CACHE: OnceLock<Mutex<HashMap<u32, (bool, bool)>>> = OnceLock::new();
 
 fn set_proc_info_fn() -> Option<FnSetProcessInformation> {
     *SET_PROC_INFO.get_or_init(|| unsafe {
@@ -193,7 +220,8 @@ pub fn recommended_v8_heap_mb(total_phys_mb: f64) -> u32 {
 }
 
 /// Computes a safe WebView2 renderer process limit scaled to system RAM.
-#[allow(dead_code)]
+/// With `--site-per-process` enabled, Chromium still enforces strict cross-site isolation
+/// while reusing renderer processes for same-site tabs within this cap.
 pub fn recommended_renderer_limit(total_phys_mb: f64) -> u32 {
     if total_phys_mb >= 7_500.0 { 3 } else { 2 }
 }
@@ -208,6 +236,27 @@ fn role_cache() -> &'static Mutex<HashMap<u32, ProcRole>> {
 
 fn trim_cooldown() -> &'static Mutex<HashMap<u32, Instant>> {
     TRIM_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn policy_cache() -> &'static Mutex<HashMap<u32, (bool, bool)>> {
+    POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Drops exited PIDs from all per-PID caches so Windows PID reuse never assigns
+/// a stale role (e.g. Crashpad -> AudioService) or skips a needed policy update.
+fn prune_dead_pids(live: &HashSet<u32>, own_pid: u32) {
+    if let Ok(mut m) = role_cache().lock() {
+        m.retain(|pid, _| live.contains(pid));
+    }
+    if let Ok(mut m) = cpu_hist().lock() {
+        m.retain(|pid, _| live.contains(pid));
+    }
+    if let Ok(mut m) = policy_cache().lock() {
+        m.retain(|pid, _| live.contains(pid));
+    }
+    if let Ok(mut m) = trim_cooldown().lock() {
+        m.retain(|pid, _| *pid == own_pid || live.contains(pid));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +293,31 @@ pub(crate) fn classify_cmdline(cmd: &str) -> ProcRole {
     }
 }
 
+fn decode_unicode_string_buf(buf_u64: &[u64]) -> Option<String> {
+    let byte_len_total = buf_u64.len() * std::mem::size_of::<u64>();
+    if byte_len_total < std::mem::size_of::<UnicodeString>() {
+        return None;
+    }
+    let us = unsafe { &*(buf_u64.as_ptr() as *const UnicodeString) };
+    if us.buffer.is_null() || us.length == 0 || (us.length % 2) != 0 {
+        return None;
+    }
+    let base = buf_u64.as_ptr() as usize;
+    let end = base.checked_add(byte_len_total)?;
+    let ptr = us.buffer as usize;
+    let byte_len = us.length as usize;
+    if ptr < base || ptr.checked_add(byte_len)? > end {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buf_u64.as_ptr() as *const u8, byte_len_total) };
+    let off = ptr - base;
+    let utf16: Vec<u16> = bytes[off..off + byte_len]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&utf16))
+}
+
 unsafe fn query_process_cmdline(h: HANDLE) -> Option<String> {
     let nt_fn = nt_query_proc_fn()?;
     let mut ret_len: u32 = 0;
@@ -259,36 +333,23 @@ unsafe fn query_process_cmdline(h: HANDLE) -> Option<String> {
     if ret_len == 0 || ret_len > 65536 {
         return None;
     }
-    let mut buf = vec![0u8; ret_len as usize];
+    // 8-byte aligned backing store for `UNICODE_STRING` on 64-bit Windows.
+    let words = (ret_len as usize).div_ceil(std::mem::size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let buf_bytes = (words * std::mem::size_of::<u64>()) as u32;
     let status = unsafe {
         nt_fn(
             h,
             PROCESS_COMMAND_LINE_INFORMATION,
             buf.as_mut_ptr() as *mut c_void,
-            ret_len,
+            buf_bytes,
             &mut ret_len,
         )
     };
-    if status < 0 || buf.len() < std::mem::size_of::<UnicodeString>() {
+    if status < 0 {
         return None;
     }
-    let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
-    if us.buffer.is_null() || us.length == 0 || (us.length % 2) != 0 {
-        return None;
-    }
-    let base = buf.as_ptr() as usize;
-    let end = base + buf.len();
-    let ptr = us.buffer as usize;
-    let byte_len = us.length as usize;
-    if ptr < base || ptr.saturating_add(byte_len) > end {
-        return None;
-    }
-    let off = ptr - base;
-    let utf16: Vec<u16> = buf[off..off + byte_len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    Some(String::from_utf16_lossy(&utf16))
+    decode_unicode_string_buf(&buf)
 }
 
 unsafe fn proc_role(pid: u32, h: HANDLE) -> ProcRole {
@@ -363,52 +424,60 @@ unsafe fn sample_cpu_pct(pid: u32, h: HANDLE) -> f64 {
     }
 }
 
-/// Sets Windows EcoQoS and/or `MEMORY_PRIORITY` for a process (`pid == 0` means self).
-pub fn set_process_eco_and_low_mem(pid: u32, enable_eco: bool, low_mem: bool) -> bool {
+unsafe fn apply_eco_and_low_mem_handle(h: HANDLE, enable_eco: bool, low_mem: bool) -> bool {
     let Some(set_fn) = set_proc_info_fn() else {
         return false;
     };
-    unsafe {
-        let own = pid == 0;
-        let h = if own {
-            GetCurrentProcess()
+    let pri = MemoryPriorityInfo {
+        memory_priority: if low_mem {
+            MEMORY_PRIORITY_VERY_LOW
         } else {
-            OpenProcess(PROCESS_SET_INFO | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        };
-        if h.is_null() {
-            return false;
-        }
-        let pri = MemoryPriorityInfo {
-            memory_priority: if low_mem {
-                MEMORY_PRIORITY_VERY_LOW
-            } else {
-                MEMORY_PRIORITY_NORMAL
-            },
-        };
-        let ok1 = set_fn(
+            MEMORY_PRIORITY_NORMAL
+        },
+    };
+    let ok1 = unsafe {
+        set_fn(
             h,
             PROCESS_MEMORY_PRIORITY_CLASS,
             &pri as *const _ as *const c_void,
             std::mem::size_of::<MemoryPriorityInfo>() as u32,
-        ) != 0;
+        ) != 0
+    };
 
-        let eco = PowerThrottlingState {
-            version: 1,
-            control_mask: EXECUTION_SPEED_MASK,
-            state_mask: if enable_eco { EXECUTION_SPEED_MASK } else { 0 },
-        };
-        let ok2 = set_fn(
+    let eco = PowerThrottlingState {
+        version: 1,
+        control_mask: EXECUTION_SPEED_MASK,
+        state_mask: if enable_eco { EXECUTION_SPEED_MASK } else { 0 },
+    };
+    let ok2 = unsafe {
+        set_fn(
             h,
             PROCESS_POWER_THROTTLING_CLASS,
             &eco as *const _ as *const c_void,
             std::mem::size_of::<PowerThrottlingState>() as u32,
-        ) != 0;
+        ) != 0
+    };
+    ok1 || ok2
+}
 
-        if !own {
-            CloseHandle(h);
-        }
-        ok1 || ok2
+/// Sets Windows EcoQoS and/or `MEMORY_PRIORITY` for a process (`pid == 0` means self).
+#[allow(dead_code)]
+pub fn set_process_eco_and_low_mem(pid: u32, enable_eco: bool, low_mem: bool) -> bool {
+    if pid == 0 {
+        return unsafe { apply_eco_and_low_mem_handle(GetCurrentProcess(), enable_eco, low_mem) };
     }
+    let Some(h) = OwnedHandle::from_raw(unsafe {
+        OpenProcess(PROCESS_SET_INFO | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+    }) else {
+        return false;
+    };
+    let ok = unsafe { apply_eco_and_low_mem_handle(h.as_raw(), enable_eco, low_mem) };
+    if ok {
+        if let Ok(mut map) = policy_cache().lock() {
+            map.insert(pid, (enable_eco, low_mem));
+        }
+    }
+    ok
 }
 
 /// Collects all descendant PIDs of the current process (WebView2 worker tree).
@@ -416,24 +485,23 @@ pub fn child_pids() -> Vec<u32> {
     let my_pid = unsafe { GetCurrentProcessId() };
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap.is_null() || snap as isize == -1 {
+        let Some(snap) = OwnedHandle::from_raw(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
+        else {
             return Vec::new();
-        }
+        };
         let mut pe: PROCESSENTRY32W = std::mem::zeroed();
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        if Process32FirstW(snap, &mut pe) != 0 {
+        if Process32FirstW(snap.as_raw(), &mut pe) != 0 {
             loop {
                 children_map
                     .entry(pe.th32ParentProcessID)
                     .or_default()
                     .push(pe.th32ProcessID);
-                if Process32NextW(snap, &mut pe) == 0 {
+                if Process32NextW(snap.as_raw(), &mut pe) == 0 {
                     break;
                 }
             }
         }
-        CloseHandle(snap);
     }
 
     let mut visited = HashSet::new();
@@ -482,18 +550,21 @@ pub fn tree_memory_mb() -> (f64, f64, usize) {
         count += 1;
 
         for pid in child_pids() {
-            let mut h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
-            if h.is_null() {
-                h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            }
-            if !h.is_null() {
-                let (kws, kpriv) = query_proc_mem(h);
+            let h = OwnedHandle::from_raw(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))
+                .or_else(|| {
+                    OwnedHandle::from_raw(OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                        0,
+                        pid,
+                    ))
+                });
+            if let Some(h) = h {
+                let (kws, kpriv) = query_proc_mem(h.as_raw());
                 if kws > 0 || kpriv > 0 {
                     total_ws += kws;
                     total_priv += kpriv;
                     count += 1;
                 }
-                CloseHandle(h);
             }
         }
     }
@@ -502,23 +573,26 @@ pub fn tree_memory_mb() -> (f64, f64, usize) {
 }
 
 /// Role-aware, budget-driven adaptive OS memory compression.
-/// - Inspects process command lines via `NtQueryInformationProcess` to distinguish
-///   Crashpad / Utility / Extension / Browser / Gpu / Renderer / Audio roles.
+/// - Reuses a single process handle per child PID (zero redundant `OpenProcess` calls).
+/// - Prunes exited PIDs from caches to prevent PID-reuse misclassification.
 /// - Protects active Audio and keep-awake playback while applying EcoQoS + WS trimming to helpers.
-/// - When total working set exceeds the 80 MB target budget, trims the largest non-audio processes.
+/// - When total working set exceeds the 64 MB target budget, trims the largest non-audio processes.
 /// Returns `(trimmed_procs, eco_applied_procs)`.
 pub fn adaptive_compress_tree(has_keep_awake: bool) -> (usize, usize) {
     const MB: usize = 1024 * 1024;
-    const TOTAL_WS_BUDGET: usize = 80 * MB;
+    let total_ws_budget: usize = if has_keep_awake { 160 * MB } else { 64 * MB };
     let mut trimmed = 0usize;
     let mut eco_applied = 0usize;
     let mut total_ws = 0usize;
-    let mut candidates: Vec<(u32, ProcRole, usize, f64)> = Vec::new();
+
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let kids = child_pids();
+    let live_set: HashSet<u32> = kids.iter().copied().collect();
+    prune_dead_pids(&live_set, own_pid);
 
     unsafe {
-        let own_pid = GetCurrentProcessId();
         let (own_ws, _) = query_proc_mem(GetCurrentProcess());
-        if own_ws > 10 * MB
+        if own_ws > 8 * MB
             && cooldown_ready(own_pid, 6)
             && SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0
         {
@@ -529,75 +603,94 @@ pub fn adaptive_compress_tree(has_keep_awake: bool) -> (usize, usize) {
             total_ws += own_ws;
         }
 
-        for pid in child_pids() {
-            let mut h = OpenProcess(
+        if kids.is_empty() {
+            return (trimmed, eco_applied);
+        }
+
+        let mut candidates: Vec<(u32, OwnedHandle, usize, f64)> = Vec::new();
+        for pid in kids {
+            let mut has_set_info = true;
+            let h = OwnedHandle::from_raw(OpenProcess(
                 PROCESS_SET_QUOTA | PROCESS_SET_INFO | PROCESS_QUERY_LIMITED_INFORMATION,
                 0,
                 pid,
-            );
-            if h.is_null() {
-                h = OpenProcess(
+            ))
+            .or_else(|| {
+                has_set_info = false;
+                OwnedHandle::from_raw(OpenProcess(
                     PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
                     0,
                     pid,
-                );
-            }
-            if h.is_null() {
+                ))
+            });
+            let Some(h) = h else {
                 continue;
-            }
-            let role = proc_role(pid, h);
-            let (ws, _) = query_proc_mem(h);
-            let cpu = sample_cpu_pct(pid, h);
+            };
+            let role = proc_role(pid, h.as_raw());
+            let (ws, _) = query_proc_mem(h.as_raw());
+            let cpu = sample_cpu_pct(pid, h.as_raw());
 
             let (want_eco, want_low, thresh_mb, min_gap) = match role {
-                ProcRole::Crashpad | ProcRole::Utility => (true, true, 2 * MB, 4u64),
+                ProcRole::Crashpad | ProcRole::Utility => (true, true, MB, 4u64),
                 ProcRole::Audio => (false, !has_keep_awake, 16 * MB, 12u64),
-                ProcRole::Extension => (cpu <= 4.0, false, 16 * MB, 10u64),
-                ProcRole::Browser => (cpu <= 2.0, true, 12 * MB, 5u64),
+                ProcRole::Extension => (cpu <= 4.0, false, 14 * MB, 10u64),
+                ProcRole::Browser => (cpu <= 2.0, true, 10 * MB, 5u64),
                 ProcRole::Gpu => {
                     if cpu > 25.0 {
                         (false, false, 24 * MB, 5u64)
                     } else {
-                        (cpu <= 2.0, true, 12 * MB, 5u64)
+                        (cpu <= 2.0, true, 10 * MB, 5u64)
                     }
                 }
                 ProcRole::Renderer => {
                     if cpu > 20.0 || has_keep_awake {
                         let low = !(has_keep_awake && cpu > 15.0);
-                        (false, low, 32 * MB, 4u64)
+                        (false, low, 28 * MB, 4u64)
                     } else {
-                        (cpu <= 2.0, true, 16 * MB, 4u64)
+                        (cpu <= 2.0, true, 12 * MB, 4u64)
                     }
                 }
             };
 
-            if set_process_eco_and_low_mem(pid, want_eco, want_low) && want_eco {
+            let prev_policy = policy_cache()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&pid).copied());
+            if has_set_info && prev_policy != Some((want_eco, want_low)) {
+                if apply_eco_and_low_mem_handle(h.as_raw(), want_eco, want_low) {
+                    if let Ok(mut m) = policy_cache().lock() {
+                        m.insert(pid, (want_eco, want_low));
+                    }
+                    if want_eco {
+                        eco_applied += 1;
+                    }
+                }
+            } else if want_eco && prev_policy == Some((true, want_low)) {
                 eco_applied += 1;
             }
 
             let did_trim = ws > thresh_mb
                 && cooldown_ready(pid, min_gap)
-                && SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) != 0;
+                && SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0;
             if did_trim {
                 mark_trimmed(pid);
                 trimmed += 1;
                 total_ws += ws / 4;
             } else {
                 total_ws += ws;
-                if role != ProcRole::Audio && ws > 6 * MB {
-                    candidates.push((pid, role, ws, cpu));
+                if role != ProcRole::Audio && ws > 5 * MB && candidates.len() < 32 {
+                    candidates.push((pid, h, ws, cpu));
                 }
             }
-            CloseHandle(h);
         }
 
-        if total_ws > TOTAL_WS_BUDGET {
+        if total_ws > total_ws_budget {
             candidates.sort_by(|a, b| b.2.cmp(&a.2));
-            for (pid, _role, ws, cpu) in candidates {
-                if total_ws <= TOTAL_WS_BUDGET {
+            for (pid, h, ws, cpu) in candidates {
+                if total_ws <= total_ws_budget {
                     break;
                 }
-                let gap = if total_ws > 110 * MB {
+                let gap = if total_ws > 96 * MB {
                     2
                 } else if cpu > 18.0 {
                     5
@@ -607,14 +700,10 @@ pub fn adaptive_compress_tree(has_keep_awake: bool) -> (usize, usize) {
                 if !cooldown_ready(pid, gap) {
                     continue;
                 }
-                let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if !h.is_null() {
-                    if SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) != 0 {
-                        mark_trimmed(pid);
-                        trimmed += 1;
-                        total_ws = total_ws.saturating_sub((ws * 3) / 4);
-                    }
-                    CloseHandle(h);
+                if SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0 {
+                    mark_trimmed(pid);
+                    trimmed += 1;
+                    total_ws = total_ws.saturating_sub((ws * 3) / 4);
                 }
             }
         }
@@ -623,22 +712,69 @@ pub fn adaptive_compress_tree(has_keep_awake: bool) -> (usize, usize) {
     (trimmed, eco_applied)
 }
 
+/// Trims cold startup GDI/font/DLL initialization pages right after first paint
+/// without EcoQoS-throttling the interactive UI process.
+/// Returns `(trimmed_procs, ws_mb, priv_mb)`.
+pub fn trim_startup_working_set() -> (usize, f64, f64) {
+    let mut trimmed = 0usize;
+    let own_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        if SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0 {
+            mark_trimmed(own_pid);
+            trimmed += 1;
+        }
+        for pid in child_pids() {
+            if let Some(h) = OwnedHandle::from_raw(OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )) {
+                if SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0 {
+                    mark_trimmed(pid);
+                    trimmed += 1;
+                }
+            }
+        }
+    }
+    let (ws, priv_u, _) = tree_memory_mb();
+    (trimmed, ws, priv_u)
+}
+
 /// Invokes Windows working-set trimming (`SetProcessWorkingSetSizeEx` -1, -1)
 /// across the main process and all WebView2 child processes (manual compress).
 pub fn trim_process_tree() -> usize {
     let mut trimmed = 0usize;
     unsafe {
+        let own_pid = GetCurrentProcessId();
         if SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0 {
+            mark_trimmed(own_pid);
             trimmed += 1;
         }
         for pid in child_pids() {
-            let _ = set_process_eco_and_low_mem(pid, true, true);
-            let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !h.is_null() {
-                if SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0) != 0 {
+            let mut has_set_info = true;
+            let h = OwnedHandle::from_raw(OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_SET_INFO | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            ))
+            .or_else(|| {
+                has_set_info = false;
+                OwnedHandle::from_raw(OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                ))
+            });
+            if let Some(h) = h {
+                if has_set_info && apply_eco_and_low_mem_handle(h.as_raw(), true, true) {
+                    if let Ok(mut m) = policy_cache().lock() {
+                        m.insert(pid, (true, true));
+                    }
+                }
+                if SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0 {
+                    mark_trimmed(pid);
                     trimmed += 1;
                 }
-                CloseHandle(h);
             }
         }
     }
@@ -665,11 +801,52 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_compress_works() {
+    fn adaptive_compress_and_startup_trim_work() {
         let (_trimmed, _eco) = adaptive_compress_tree(false);
-        let (ws, priv_u, cnt) = tree_memory_mb();
-        assert!(cnt >= 1);
+        let (startup_trimmed, ws, priv_u) = trim_startup_working_set();
+        assert!(startup_trimmed >= 1);
         assert!(ws > 0.1 && priv_u > 0.1);
+    }
+
+    #[test]
+    fn prune_dead_pids_clears_stale_entries() {
+        let dead_pid = 999_991u32;
+        if let Ok(mut m) = role_cache().lock() {
+            m.insert(dead_pid, ProcRole::Crashpad);
+        }
+        if let Ok(mut m) = policy_cache().lock() {
+            m.insert(dead_pid, (true, true));
+        }
+        let live = HashSet::new();
+        prune_dead_pids(&live, 1234);
+        assert!(role_cache().lock().unwrap().get(&dead_pid).is_none());
+        assert!(policy_cache().lock().unwrap().get(&dead_pid).is_none());
+    }
+
+    #[test]
+    fn unicode_string_decoder_handles_aligned_and_invalid_bounds() {
+        let text: Vec<u16> = "test.exe".encode_utf16().collect();
+        let hdr_size = std::mem::size_of::<UnicodeString>();
+        let total = hdr_size + text.len() * 2;
+        let words = total.div_ceil(8);
+        let mut buf = vec![0u64; words];
+        unsafe {
+            let base = buf.as_mut_ptr() as *mut u8;
+            let str_ptr = base.add(hdr_size) as *mut u16;
+            std::ptr::copy_nonoverlapping(text.as_ptr(), str_ptr, text.len());
+            let us = &mut *(buf.as_mut_ptr() as *mut UnicodeString);
+            us.length = (text.len() * 2) as u16;
+            us.maximum_length = us.length;
+            us.buffer = str_ptr;
+        }
+        assert_eq!(decode_unicode_string_buf(&buf).as_deref(), Some("test.exe"));
+
+        // Out-of-bounds buffer pointer rejected safely
+        unsafe {
+            let us = &mut *(buf.as_mut_ptr() as *mut UnicodeString);
+            us.length = 200;
+        }
+        assert_eq!(decode_unicode_string_buf(&buf), None);
     }
 
     #[test]

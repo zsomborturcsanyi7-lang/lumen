@@ -1,13 +1,16 @@
 //! Networking via Windows WinHTTP:
 //! - Shared persistent session (DNS/TLS/HTTP2 connection pooling)
 //! - Automatic gzip/deflate decompression
-//! - Browser-grade headers, redirect tracking, GET + POST
-//! - In-memory per-domain cookie jar
+//! - Windows-locale `Accept-Language`, strict CRLF header hygiene, GET + POST
+//! - Hardened in-memory per-domain cookie jar (`Secure`, `__Host-`, `__Secure-`, `Max-Age`)
+//! - Initial-hop & per-redirect SSRF / scheme / HTTPS-downgrade enforcement
 //! - Charset decoding (UTF-8 + Windows-1250 / ISO-8859-2 fallback)
-//! - Page cache + background hover prefetch + safe downloads
+//! - Page cache + background hover prefetch + collision-safe downloads with MotW
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,17 +18,18 @@ use std::time::Instant;
 
 use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP,
-    WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
-    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_DECOMPRESSION,
-    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_OPTION_URL,
-    WINHTTP_PROTOCOL_FLAG_HTTP2, WINHTTP_QUERY_CONTENT_DISPOSITION, WINHTTP_QUERY_CONTENT_TYPE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_SET_COOKIE,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_FLAG_SECURE,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+    WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_OPTION_URL, WINHTTP_PROTOCOL_FLAG_HTTP2,
+    WINHTTP_QUERY_CONTENT_DISPOSITION, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_SET_COOKIE, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_WAKE: u32 = 0x8001;
@@ -63,10 +67,17 @@ fn conn_pool() -> &'static Mutex<VecDeque<(String, u16, Arc<ConnHandle>)>> {
     CONN_POOL.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_POOLED_CONNS)))
 }
 
-fn pooled_connect(sess: *mut c_void, host: &str, port: u16) -> Result<(Arc<ConnHandle>, bool), String> {
+fn pooled_connect(
+    sess: *mut c_void,
+    host: &str,
+    port: u16,
+) -> Result<(Arc<ConnHandle>, bool), String> {
     let key_host = host.to_ascii_lowercase();
     if let Ok(mut pool) = conn_pool().lock() {
-        if let Some(pos) = pool.iter().position(|(h, p, _)| *h == key_host && *p == port) {
+        if let Some(pos) = pool
+            .iter()
+            .position(|(h, p, _)| *h == key_host && *p == port)
+        {
             let item = pool.remove(pos).unwrap();
             let handle = item.2.clone();
             pool.push_back(item);
@@ -98,6 +109,7 @@ fn evict_connect(host: &str, port: u16) {
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMG_BYTES: usize = 1536 * 1024;
 const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+const MAX_COOKIE_HEADER_BYTES: usize = 8192;
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
@@ -105,7 +117,79 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[derive(Clone, Debug)]
+#[inline]
+fn has_header_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+#[inline]
+fn sanitize_header_line(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn format_accept_language(raw_locale: &str) -> String {
+    let clean: String = raw_locale
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(24)
+        .collect();
+    if clean.is_empty() || clean.eq_ignore_ascii_case("en-US") {
+        return "en-US,en;q=0.9".to_string();
+    }
+    let short = clean.split('-').next().unwrap_or(&clean);
+    if short.eq_ignore_ascii_case("en") {
+        return format!("{clean},en;q=0.9");
+    }
+    if short.eq_ignore_ascii_case(&clean) {
+        format!("{clean},en-US;q=0.8,en;q=0.7")
+    } else {
+        format!("{clean},{short};q=0.9,en-US;q=0.8,en;q=0.7")
+    }
+}
+
+fn accept_language_header() -> &'static str {
+    static LANG: OnceLock<String> = OnceLock::new();
+    LANG.get_or_init(|| {
+        type FnGetUserDefaultLocaleName = unsafe extern "system" fn(*mut u16, i32) -> i32;
+        unsafe {
+            let dll = wide("kernel32.dll");
+            let h = GetModuleHandleW(dll.as_ptr());
+            if !h.is_null() {
+                if let Some(p) = GetProcAddress(h, b"GetUserDefaultLocaleName\0".as_ptr()) {
+                    let f: FnGetUserDefaultLocaleName = std::mem::transmute(p);
+                    let mut buf = [0u16; 85];
+                    let n = f(buf.as_mut_ptr(), buf.len() as i32);
+                    if n > 1 {
+                        let raw = String::from_utf16_lossy(&buf[..(n as usize - 1)]);
+                        return format_accept_language(&raw);
+                    }
+                }
+            }
+        }
+        "en-US,en;q=0.9".to_string()
+    })
+    .as_str()
+}
+
+fn escape_html_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Parts {
     secure: bool,
     host: String,
@@ -118,6 +202,10 @@ fn parse(url: &str) -> Option<Parts> {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
         (false, r)
+    } else if url.len() >= 8 && url.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+        (true, &url[8..])
+    } else if url.len() >= 7 && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+        (false, &url[7..])
     } else {
         return None;
     };
@@ -125,8 +213,11 @@ fn parse(url: &str) -> Option<Parts> {
         .find(|c| c == '/' || c == '?' || c == '#')
         .unwrap_or(rest.len());
     let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     let raw_path = if end < rest.len() { &rest[end..] } else { "/" };
-    // A #fragment nem megy ki a szerverre
+    // Never send #fragment over HTTP.
     let path = match raw_path.find('#') {
         Some(h) => {
             let p = &raw_path[..h];
@@ -136,10 +227,26 @@ fn parse(url: &str) -> Option<Parts> {
     }
     .to_string();
 
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+    let default_port = if secure { 443 } else { 80 };
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open.find(']')?;
+        let ipv6 = &after_open[..close_idx];
+        if ipv6.is_empty() {
+            return None;
+        }
+        let tail = &after_open[close_idx + 1..];
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().ok()?
+        } else {
+            return None;
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
         (h.to_string(), p.parse().ok()?)
     } else {
-        (authority.to_string(), if secure { 443 } else { 80 })
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
         return None;
@@ -239,13 +346,13 @@ fn session() -> Result<*mut c_void, String> {
                 &tls as *const _ as *const c_void,
                 4,
             );
-            // Timeoutok (ms): DNS 5s, connect 8s, send 10s, recv 15s
+            // Timeouts (ms): DNS 5s, connect 8s, send 10s, recv 15s
             let _ = WinHttpSetTimeouts(h, 5000, 8000, 10000, 15000);
         }
         h as usize
     });
     if raw == 0 {
-        Err("WinHttpOpen sikertelen".into())
+        Err("WinHttpOpen failed".into())
     } else {
         Ok(raw as *mut c_void)
     }
@@ -260,7 +367,7 @@ struct CookieEntry {
 }
 
 /// Hardened in-memory cookie jar (scope_host -> cookies) enforcing `Secure`, `__Host-`, `__Secure-`,
-/// and public-suffix domain boundaries.
+/// `Max-Age<=0` deletion, strict CRLF/control rejection, and public-suffix boundaries.
 static COOKIES: OnceLock<Mutex<HashMap<String, Vec<CookieEntry>>>> = OnceLock::new();
 
 fn cookie_jar() -> &'static Mutex<HashMap<String, Vec<CookieEntry>>> {
@@ -281,8 +388,14 @@ fn is_public_suffix(dom: &str) -> bool {
                 | "gov.uk"
                 | "com.au"
                 | "net.au"
+                | "org.au"
+                | "co.nz"
+                | "com.cn"
+                | "co.kr"
                 | "com.br"
                 | "co.jp"
+                | "ne.jp"
+                | "or.jp"
                 | "co.hu"
                 | "github.io"
                 | "vercel.app"
@@ -293,7 +406,16 @@ fn is_public_suffix(dom: &str) -> bool {
                 | "onrender.com"
                 | "workers.dev"
                 | "blogspot.com"
+                | "azurewebsites.net"
+                | "cloudfront.net"
+                | "firebaseapp.com"
+                | "web.app"
+                | "fly.dev"
+                | "railway.app"
         );
+    }
+    if parts.len() == 3 && dom == "s3.amazonaws.com" {
+        return true;
     }
     false
 }
@@ -307,7 +429,18 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
         && &host[host.len() - domain.len()..] == domain
 }
 
+fn is_valid_cookie_name(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 128
+        && !k
+            .bytes()
+            .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b';' | b'=' | b','))
+}
+
 fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
+    if has_header_ctl(header_val) {
+        return;
+    }
     let mut parts_iter = header_val.split(';');
     let first = parts_iter.next().unwrap_or("").trim();
     let Some((k, v)) = first.split_once('=') else {
@@ -315,7 +448,7 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
     };
     let k = k.trim().to_string();
     let v = v.trim().to_string();
-    if k.is_empty() || k.len() > 128 || v.len() > 2048 || k.contains('\r') || v.contains('\r') {
+    if !is_valid_cookie_name(&k) || v.len() > 2048 || has_header_ctl(&v) || v.contains(';') {
         return;
     }
     let host_low = host.trim_end_matches('.').to_ascii_lowercase();
@@ -326,18 +459,32 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
     let mut attr_secure = false;
     let mut attr_domain: Option<String> = None;
     let mut attr_path = String::from("/");
+    let mut expired = false;
     for attr in parts_iter {
         let a = attr.trim();
         if a.eq_ignore_ascii_case("secure") {
             attr_secure = true;
         } else if let Some((ak, av)) = a.split_once('=') {
-            if ak.trim().eq_ignore_ascii_case("domain") {
-                let d = av.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
+            let key = ak.trim();
+            let val = av.trim();
+            if key.eq_ignore_ascii_case("domain") {
+                let d = val
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 if !d.is_empty() && !is_public_suffix(&d) && host_matches_domain(&host_low, &d) {
                     attr_domain = Some(d);
                 }
-            } else if ak.trim().eq_ignore_ascii_case("path") {
-                attr_path = av.trim().to_string();
+            } else if key.eq_ignore_ascii_case("path") {
+                attr_path = val.to_string();
+            } else if key.eq_ignore_ascii_case("max-age") {
+                if let Ok(secs) = val.parse::<i64>() {
+                    if secs <= 0 {
+                        expired = true;
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("expires") && val.contains("1970") {
+                expired = true;
             }
         }
     }
@@ -345,20 +492,34 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
     if k.starts_with("__Secure-") && !(is_https && attr_secure) {
         return;
     }
-    if k.starts_with("__Host-") && !(is_https && attr_secure && attr_domain.is_none() && attr_path == "/") {
+    if k.starts_with("__Host-")
+        && !(is_https && attr_secure && attr_domain.is_none() && attr_path == "/")
+    {
         return;
     }
 
     let domain_wide = attr_domain.is_some();
     let scope = attr_domain.unwrap_or(host_low);
     if let Ok(mut jar) = cookie_jar().lock() {
+        if expired {
+            if let Some(list) = jar.get_mut(&scope) {
+                list.retain(|e| !(e.name == k && e.domain_wide == domain_wide));
+                if list.is_empty() {
+                    jar.remove(&scope);
+                }
+            }
+            return;
+        }
         if jar.len() > 128 && !jar.contains_key(&scope) {
             if let Some(first_k) = jar.keys().next().cloned() {
                 jar.remove(&first_k);
             }
         }
         let list = jar.entry(scope).or_default();
-        if let Some(existing) = list.iter_mut().find(|e| e.name == k && e.domain_wide == domain_wide) {
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|e| e.name == k && e.domain_wide == domain_wide)
+        {
             existing.value = v;
             existing.secure = attr_secure;
         } else if list.len() < 32 {
@@ -375,12 +536,36 @@ fn store_set_cookie(host: &str, header_val: &str, is_https: bool) {
 fn cookie_header_for(host: &str, is_https: bool) -> Option<String> {
     let host_low = host.trim_end_matches('.').to_ascii_lowercase();
     let jar = cookie_jar().lock().ok()?;
-    let mut pairs = Vec::new();
+    let mut out = String::new();
+    let mut seen_names: Vec<&str> = Vec::new();
+    fn push_entry<'a>(
+        c: &'a CookieEntry,
+        is_https: bool,
+        out: &mut String,
+        seen: &mut Vec<&'a str>,
+    ) {
+        if (c.secure && !is_https) || has_header_ctl(&c.name) || has_header_ctl(&c.value) {
+            return;
+        }
+        if seen.contains(&c.name.as_str()) {
+            return;
+        }
+        let extra = c.name.len() + 1 + c.value.len() + if out.is_empty() { 0 } else { 2 };
+        if out.len() + extra > MAX_COOKIE_HEADER_BYTES {
+            return;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&c.name);
+        out.push('=');
+        out.push_str(&c.value);
+        seen.push(c.name.as_str());
+    }
+    // Exact-host cookies take precedence over domain-wide cookies (RFC 6265).
     if let Some(list) = jar.get(&host_low) {
         for c in list {
-            if !c.secure || is_https {
-                pairs.push(format!("{}={}", c.name, c.value));
-            }
+            push_entry(c, is_https, &mut out, &mut seen_names);
         }
     }
     let mut tail: &str = &host_low;
@@ -391,22 +576,23 @@ fn cookie_header_for(host: &str, is_https: bool) -> Option<String> {
         }
         if let Some(list) = jar.get(tail) {
             for c in list {
-                if c.domain_wide && (!c.secure || is_https) {
-                    pairs.push(format!("{}={}", c.name, c.value));
+                if c.domain_wide {
+                    push_entry(c, is_https, &mut out, &mut seen_names);
                 }
             }
         }
     }
-    if pairs.is_empty() {
+    if out.is_empty() {
         None
     } else {
-        Some(pairs.join("; "))
+        Some(out)
     }
 }
 
 pub fn clear_cookies() {
     if let Ok(mut jar) = cookie_jar().lock() {
         jar.clear();
+        jar.shrink_to_fit();
     }
 }
 
@@ -419,7 +605,14 @@ unsafe fn close(h: *mut c_void) {
 unsafe fn query_header_string(req: *mut c_void, level: u32, index: &mut u32) -> Option<String> {
     let mut len: u32 = 0;
     unsafe {
-        WinHttpQueryHeaders(req, level, std::ptr::null(), std::ptr::null_mut(), &mut len, index);
+        WinHttpQueryHeaders(
+            req,
+            level,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut len,
+            index,
+        );
     }
     if len == 0 || len > 16384 {
         return None;
@@ -483,7 +676,6 @@ fn decode_body(raw: &[u8], content_type: &str) -> String {
             return s.to_string();
         }
     }
-    // Windows-1250 upper codepage table (0x80..=0xFF)
     let mut out = String::with_capacity(raw.len());
     for &b in raw {
         if b < 0x80 {
@@ -496,8 +688,10 @@ fn decode_body(raw: &[u8], content_type: &str) -> String {
                 0x85 => '…',
                 0x8A => 'Š',
                 0x8B => '‹',
+                0x8C => 'Ś',
                 0x8D => 'Ť',
                 0x8E => 'Ž',
+                0x8F => 'Ź',
                 0x91 => '‘',
                 0x92 => '’',
                 0x93 => '“',
@@ -507,31 +701,67 @@ fn decode_body(raw: &[u8], content_type: &str) -> String {
                 0x97 => '—',
                 0x9A => 'š',
                 0x9B => '›',
+                0x9C => 'ś',
+                0x9D => 'ť',
                 0x9E => 'ž',
+                0x9F => 'ź',
                 0xA0 => ' ',
+                0xA3 => 'Ł',
+                0xA5 => 'Ą',
                 0xA9 => '©',
                 0xAB => '«',
                 0xAE => '®',
+                0xAF => 'Ż',
                 0xB0 => '°',
+                0xB3 => 'ł',
+                0xB9 => 'ą',
                 0xBB => '»',
+                0xBC => 'Ľ',
+                0xBE => 'ľ',
+                0xBF => 'ż',
                 0xC1 => 'Á',
+                0xC4 => 'Ä',
+                0xC6 => 'Ć',
+                0xC8 => 'Č',
                 0xC9 => 'É',
+                0xCA => 'Ę',
+                0xCC => 'Ě',
                 0xCD => 'Í',
+                0xCF => 'Ď',
+                0xD1 => 'Ń',
+                0xD2 => 'Ň',
                 0xD3 => 'Ó',
+                0xD4 => 'Ô',
                 0xD5 => 'Ő',
                 0xD6 => 'Ö',
+                0xD8 => 'Ř',
+                0xD9 => 'Ů',
                 0xDA => 'Ú',
                 0xDB => 'Ű',
                 0xDC => 'Ü',
+                0xDD => 'Ý',
+                0xDF => 'ß',
                 0xE1 => 'á',
+                0xE4 => 'ä',
+                0xE6 => 'ć',
+                0xE8 => 'č',
                 0xE9 => 'é',
+                0xEA => 'ę',
+                0xEC => 'ě',
                 0xED => 'í',
+                0xEF => 'ď',
+                0xF1 => 'ń',
+                0xF2 => 'ň',
                 0xF3 => 'ó',
+                0xF4 => 'ô',
                 0xF5 => 'ő',
                 0xF6 => 'ö',
+                0xF8 => 'ř',
+                0xF9 => 'ů',
                 0xFA => 'ú',
                 0xFB => 'ű',
                 0xFC => 'ü',
+                0xFD => 'ý',
                 other => other as char,
             };
             out.push(ch);
@@ -590,6 +820,9 @@ fn fetch_raw_once(
     max_bytes: usize,
     allow_retry_flag: &mut bool,
 ) -> Result<RawAttempt, String> {
+    if has_header_ctl(accept) || has_header_ctl(method) {
+        return Err("BLOCKED: invalid control character in HTTP header".into());
+    }
     let sess = session()?;
     let (conn, reused) = pooled_connect(sess, &parts.host, parts.port)?;
     *allow_retry_flag = reused;
@@ -621,7 +854,8 @@ fn fetch_raw_once(
         );
 
         let mut hdrs = format!(
-            "Accept: {accept}\r\nAccept-Language: en-US,en;q=0.9\r\n"
+            "Accept: {accept}\r\nAccept-Language: {}\r\n",
+            accept_language_header()
         );
         if post_body.is_some() {
             hdrs.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
@@ -674,8 +908,9 @@ fn fetch_raw_once(
         let content_type =
             query_header_string(request, WINHTTP_QUERY_CONTENT_TYPE, &mut idx0).unwrap_or_default();
         let mut idx_cd = 0u32;
-        let disposition = query_header_string(request, WINHTTP_QUERY_CONTENT_DISPOSITION, &mut idx_cd)
-            .unwrap_or_default();
+        let disposition =
+            query_header_string(request, WINHTTP_QUERY_CONTENT_DISPOSITION, &mut idx_cd)
+                .unwrap_or_default();
         let mut idx_loc = 0u32;
         let location = if matches!(status, 301 | 302 | 303 | 307 | 308) {
             query_header_string(request, WINHTTP_QUERY_LOCATION, &mut idx_loc)
@@ -689,7 +924,10 @@ fn fetch_raw_once(
             .as_ref()
             .map(|p| p.host.clone())
             .unwrap_or_else(|| parts.host.clone());
-        let cookie_https = cookie_parts.as_ref().map(|p| p.secure).unwrap_or(parts.secure);
+        let cookie_https = cookie_parts
+            .as_ref()
+            .map(|p| p.secure)
+            .unwrap_or(parts.secure);
         let mut ck_idx = 0u32;
         for _ in 0..16 {
             let prev = ck_idx;
@@ -704,24 +942,27 @@ fn fetch_raw_once(
         }
 
         let mut data = Vec::with_capacity(if location.is_some() { 0 } else { 16384 });
-        if location.is_none() {
+        if location.is_none() && max_bytes > 0 {
             let mut buf = [0u8; 32768];
             loop {
+                let remaining = max_bytes.saturating_sub(data.len());
+                if remaining == 0 {
+                    break;
+                }
+                let to_read = remaining.min(buf.len()) as u32;
                 let mut read: u32 = 0;
                 if WinHttpReadData(
                     request,
                     buf.as_mut_ptr() as *mut c_void,
-                    buf.len() as u32,
+                    to_read,
                     &mut read,
                 ) == 0
                     || read == 0
                 {
                     break;
                 }
-                data.extend_from_slice(&buf[..read as usize]);
-                if data.len() >= max_bytes {
-                    break;
-                }
+                let take = (read as usize).min(remaining);
+                data.extend_from_slice(&buf[..take]);
             }
         }
         close(request);
@@ -736,6 +977,13 @@ fn fetch_raw_once(
     }
 }
 
+fn validate_web_url(raw: &str, err_msg: &str) -> Result<String, String> {
+    match crate::security::classify(raw) {
+        Ok(crate::security::Target::Web(u)) => Ok(u),
+        _ => Err(err_msg.into()),
+    }
+}
+
 fn fetch_raw(
     url: &str,
     method: &str,
@@ -743,7 +991,8 @@ fn fetch_raw(
     accept: &str,
     max_bytes: usize,
 ) -> Result<(u32, String, String, String, Vec<u8>), String> {
-    let mut cur_url = url.to_string();
+    // Enforce SSRF, scheme, port, credentials, and CRLF validation on the very first hop too.
+    let mut cur_url = validate_web_url(url, "BLOCKED: unsafe request target (SSRF / scheme guard)")?;
     let mut cur_method = method.to_string();
     let mut cur_body = post_body.map(|s| s.to_string());
 
@@ -778,10 +1027,10 @@ fn fetch_raw(
 
         if let Some(loc) = attempt.location {
             let next_raw = resolve(&cur_url, &loc);
-            let next_url = match crate::security::classify(&next_raw) {
-                Ok(crate::security::Target::Web(u)) => u,
-                _ => return Err("BLOCKED: unsafe redirect target (SSRF / scheme guard)".into()),
-            };
+            let next_url = validate_web_url(
+                &next_raw,
+                "BLOCKED: unsafe redirect target (SSRF / scheme guard)",
+            )?;
             let next_parts = parse(&next_url).ok_or_else(|| "invalid redirect URL".to_string())?;
             if parts.secure && !next_parts.secure {
                 return Err("BLOCKED: insecure HTTPS-to-HTTP redirect downgrade".into());
@@ -826,7 +1075,8 @@ pub fn fetch_page(
     }
 
     let method = if post_body.is_some() { "POST" } else { "GET" };
-    let accept = "text/html,application/xhtml+xml,application/xml;q=0.9,image/png,image/jpeg,*/*;q=0.8";
+    let accept =
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/png,image/jpeg,*/*;q=0.8";
     let (status, final_url, content_type, disposition, data) =
         fetch_raw(url, method, post_body, accept, MAX_DOWNLOAD_BYTES)?;
 
@@ -852,10 +1102,9 @@ pub fn fetch_page(
     };
     let is_image = content_type.to_ascii_lowercase().starts_with("image/");
     let body = if is_image {
-        // Wrap direct image URLs in a minimal HTML document
         format!(
             "<html><head><title>Image</title></head><body><img src=\"{}\" alt=\"Image\"></body></html>",
-            final_url
+            escape_html_attr(&final_url)
         )
     } else {
         decode_body(slice, &content_type)
@@ -881,26 +1130,30 @@ pub fn fetch_page(
 
 /// Downloads raw bytes via GET (used for CRX3, XPI, favicons, and binaries).
 pub fn fetch_binary(url: &str, max_bytes: usize) -> Result<(u32, String, Vec<u8>), String> {
-    let (status, final_url, _ct, _disp, data) =
-        fetch_raw(url, "GET", None, "*/*", max_bytes)?;
+    let (status, final_url, _ct, _disp, data) = fetch_raw(url, "GET", None, "*/*", max_bytes)?;
     Ok((status, final_url, data))
 }
 
 /// Fetches text/JSON via GET (e.g. Firefox Add-ons API search).
 pub fn fetch_text(url: &str, max_bytes: usize) -> Result<(u32, String), String> {
-    let (status, final_url, ct, _disp, data) =
-        fetch_raw(url, "GET", None, "application/json,text/plain,*/*;q=0.8", max_bytes)?;
-    let _ = final_url;
+    let (status, _final_url, ct, _disp, data) = fetch_raw(
+        url,
+        "GET",
+        None,
+        "application/json,text/plain,*/*;q=0.8",
+        max_bytes,
+    )?;
     Ok((status, decode_body(&data, &ct)))
 }
 
-/// Downloads image bytes (checking the image cache first, then WinHTTP).
+/// Downloads image bytes (checking the image cache first, then WinHTTP with SSRF validation).
 pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
-    if let Some(bytes) = crate::cache::get_image(url) {
+    let safe_url = validate_web_url(url, "BLOCKED: unsafe image target (SSRF / scheme guard)")?;
+    if let Some(bytes) = crate::cache::get_image(&safe_url) {
         return Ok(bytes);
     }
     let (status, _final, ct, _disp, data) = fetch_raw(
-        url,
+        &safe_url,
         "GET",
         None,
         "image/png,image/jpeg,image/gif,image/bmp,image/webp,*/*;q=0.5",
@@ -909,10 +1162,11 @@ pub fn fetch_image_bytes(url: &str) -> Result<Vec<u8>, String> {
     if status >= 400 || data.is_empty() {
         return Err(format!("image status {status}"));
     }
-    if ct.to_ascii_lowercase().contains("text/html") {
-        return Err("not an image".into());
+    let ct_low = ct.to_ascii_lowercase();
+    if ct_low.contains("text/html") || ct_low.contains("javascript") || ct_low.contains("svg") {
+        return Err("not a supported raster image".into());
     }
-    crate::cache::put_image(url.to_string(), data.clone());
+    crate::cache::put_image(safe_url, data.clone());
     Ok(data)
 }
 
@@ -921,7 +1175,10 @@ static PREFETCH_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PRECONNECT_SEEN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 pub fn prefetch(url: String) {
-    if crate::cache::has_page(&url) {
+    let Ok(safe_url) = validate_web_url(&url, "blocked") else {
+        return;
+    };
+    if crate::cache::has_page(&safe_url) {
         return;
     }
     let cur = PREFETCH_INFLIGHT.load(Ordering::Acquire);
@@ -935,14 +1192,17 @@ pub fn prefetch(url: String) {
         return;
     }
     std::thread::spawn(move || {
-        let _ = fetch_page(&url, true, None);
+        let _ = fetch_page(&safe_url, true, None);
         PREFETCH_INFLIGHT.fetch_sub(1, Ordering::Release);
     });
 }
 
-/// Pre-warms WinHTTP DNS, TCP, and TLS/HTTP2 sockets for a target host without blocking UI.
+/// Pre-warms WinHTTP DNS, TCP, and TLS/HTTP2 sockets for a validated target host.
 pub fn preconnect(url: &str) {
-    let Some(parts) = parse(url) else {
+    let Ok(safe_url) = validate_web_url(url, "blocked") else {
+        return;
+    };
+    let Some(parts) = parse(&safe_url) else {
         return;
     };
     let key = format!("{}:{}", parts.host.to_ascii_lowercase(), parts.port);
@@ -977,7 +1237,22 @@ pub fn preconnect(url: &str) {
                             flags,
                         );
                         if !req.is_null() {
-                            let _ = WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0);
+                            let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                            let _ = WinHttpSetOption(
+                                req,
+                                WINHTTP_OPTION_REDIRECT_POLICY,
+                                &never as *const _ as *const c_void,
+                                4,
+                            );
+                            let _ = WinHttpSendRequest(
+                                req,
+                                std::ptr::null(),
+                                0,
+                                std::ptr::null_mut(),
+                                0,
+                                0,
+                                0,
+                            );
                             let _ = WinHttpReceiveResponse(req, std::ptr::null_mut());
                             close(req);
                         }
@@ -992,12 +1267,40 @@ fn is_reserved_win_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     matches!(
         stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "LPT1" | "LPT2" | "LPT3" | "LPT4"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     )
 }
 
-/// Safely saves a downloaded file into the user's Downloads directory and attaches Windows
-/// Mark-of-the-Web (`:Zone.Identifier` ZoneId=3) for SmartScreen/Defender protection.
+fn build_motw_payload(url: &str) -> String {
+    let safe_url = sanitize_header_line(url);
+    format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={safe_url}\r\n")
+}
+
+/// Safely saves a downloaded file into the user's Downloads directory (collision-safe via
+/// `create_new`) and attaches Windows Mark-of-the-Web (`:Zone.Identifier` ZoneId=3).
 pub fn save_download(url: &str, bytes: &[u8]) -> Result<(String, PathBuf), String> {
     let dir = std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -1026,22 +1329,47 @@ pub fn save_download(url: &str, bytes: &[u8]) -> Result<(String, PathBuf), Strin
     } else {
         trimmed.to_string()
     };
-    let mut path = dir.join(&filename);
-    if path.exists() {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        path = dir.join(format!("{ts}_{filename}"));
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut chosen_path = dir.join(&filename);
+    let mut file = None;
+    for attempt in 0..32u32 {
+        let candidate = if attempt == 0 {
+            dir.join(&filename)
+        } else if attempt == 1 {
+            dir.join(format!("{ts}_{filename}"))
+        } else {
+            dir.join(format!("{ts}_{attempt}_{filename}"))
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                chosen_path = candidate;
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("save error: {e}")),
+        }
     }
-    std::fs::write(&path, bytes).map_err(|e| format!("save error: {e}"))?;
-    let motw_path = format!("{}:Zone.Identifier", path.to_string_lossy());
-    let _ = std::fs::write(motw_path, format!("[ZoneTransfer]\r\nZoneId=3\r\nHostUrl={url}\r\n"));
-    let shown = path
+    let mut file = file.ok_or_else(|| "save error: could not allocate unique filename".to_string())?;
+    file.write_all(bytes)
+        .map_err(|e| format!("save error: {e}"))?;
+    drop(file);
+
+    let motw_path = format!("{}:Zone.Identifier", chosen_path.to_string_lossy());
+    let _ = std::fs::write(motw_path, build_motw_payload(url));
+    let shown = chosen_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or(filename);
-    Ok((shown, path))
+    Ok((shown, chosen_path))
 }
 
 #[cfg(test)]
@@ -1049,7 +1377,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn url_resolve_and_encode() {
+    fn url_resolve_encode_and_ipv6_parse() {
         assert_eq!(
             resolve("https://example.com/a/b", "/c"),
             "https://example.com/c"
@@ -1063,40 +1391,90 @@ mod tests {
             "https://cdn.example.org/x.png"
         );
         assert_eq!(url_encode("rust browser"), "rust+browser");
+
+        let v6 = parse("https://[::1]:8443/path#frag").unwrap();
+        assert!(v6.secure);
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8443);
+        assert_eq!(v6.path, "/path");
+        assert!(parse("https://user:pass@example.com/").is_none());
     }
 
     #[test]
     fn windows1250_decoding() {
-        // UTF-8 & Windows-1250 check ("árvíztűrő" = E1 72 76 ED 7A 74 FB 72 F5)
+        // Windows-1250 check ("árvíztűrő" = E1 72 76 ED 7A 74 FB 72 F5)
         let bytes = [0xE1, b'r', b'v', 0xED, b'z', b't', 0xFB, b'r', 0xF5];
-        assert_eq!(decode_body(&bytes, "text/html; charset=windows-1250"), "árvíztűrő");
+        assert_eq!(
+            decode_body(&bytes, "text/html; charset=windows-1250"),
+            "árvíztűrő"
+        );
     }
 
     #[test]
-    fn cookie_jar_works() {
+    fn cookie_jar_security_and_max_age() {
         clear_cookies();
         store_set_cookie("www.example.com", "sid=abc123; Path=/; HttpOnly", true);
         store_set_cookie("example.com", "lang=en; Domain=example.com", true);
+        store_set_cookie("www.example.com", "lang=hu; Path=/", true); // exact-host wins
         store_set_cookie("www.example.com", "sec=tok; Secure", true);
         store_set_cookie("a.co.uk", "leak=bad; Domain=co.uk", true);
+        store_set_cookie("a.cloudfront.net", "leak=bad; Domain=cloudfront.net", true);
         store_set_cookie("plainhttp.invalid", "__Host-p=1; Secure; Path=/", false);
         store_set_cookie("http.example.com", "__Host-q=1; Secure; Path=/", false);
+        // Header injection vectors rejected (\n, \r, \0, bad name)
+        store_set_cookie("www.example.com", "bad=1\nX-Evil: yes", true);
+        store_set_cookie("www.example.com", "bad2=1\rX-Evil: yes", true);
+        store_set_cookie("www.example.com", "bad name=1", true);
 
         let hdr_exact = cookie_header_for("www.example.com", true).unwrap();
         assert!(hdr_exact.contains("sid=abc123"));
-        assert!(hdr_exact.contains("lang=en"));
+        assert!(hdr_exact.contains("lang=hu"));
+        assert!(!hdr_exact.contains("lang=en"));
         assert!(hdr_exact.contains("sec=tok"));
+        assert!(!hdr_exact.contains("X-Evil"));
+        assert!(!hdr_exact.contains("bad name"));
 
         // `Secure` cookie must NOT be sent over plain HTTP
         let hdr_http = cookie_header_for("www.example.com", false).unwrap();
         assert!(!hdr_http.contains("sec=tok"));
+
+        // Max-Age=0 deletes cookie cleanly
+        store_set_cookie("www.example.com", "sid=; Max-Age=0", true);
+        assert!(!cookie_header_for("www.example.com", true).unwrap().contains("sid="));
 
         // Subdomains only receive domain-wide cookies, never public-suffix leaks or `__Host-` from plain HTTP
         let hdr_sub = cookie_header_for("sub.example.com", true).unwrap();
         assert!(!hdr_sub.contains("sid=abc123"));
         assert!(hdr_sub.contains("lang=en"));
         assert!(cookie_header_for("b.co.uk", true).is_none());
+        assert!(cookie_header_for("b.cloudfront.net", true).is_none());
         assert!(cookie_header_for("plainhttp.invalid", true).is_none());
         assert!(!cookie_header_for("http.example.com", true).unwrap().contains("__Host-q"));
+    }
+
+    #[test]
+    fn initial_hop_ssrf_and_motw_and_accept_lang() {
+        assert!(fetch_image_bytes("http://127.0.0.1/a.png").is_err());
+        assert!(fetch_binary("http://169.254.169.254/latest/meta-data/", 1024).is_err());
+        assert!(fetch_text("http://0x7f000001/", 1024).is_err());
+        assert!(fetch_raw("file:///C:/Windows/win.ini", "GET", None, "*/*", 1024).is_err());
+
+        let motw = build_motw_payload("https://example.com/a\r\nZoneId=0");
+        assert_eq!(motw.lines().count(), 3);
+        assert!(!motw.contains("\nZoneId=0"));
+        assert_eq!(
+            motw,
+            "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.com/aZoneId=0\r\n"
+        );
+
+        assert_eq!(format_accept_language("en-US"), "en-US,en;q=0.9");
+        assert_eq!(
+            format_accept_language("hu-HU"),
+            "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7"
+        );
+        assert_eq!(
+            escape_html_attr("https://x.test/a\" onload=\"1"),
+            "https://x.test/a&quot; onload=&quot;1"
+        );
     }
 }

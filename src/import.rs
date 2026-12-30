@@ -2,11 +2,12 @@
 //! - Bookmarks (recursive traversal of Chromium `Bookmarks` JSON)
 //! - History (read-only snapshot via Windows built-in `winsqlite3.dll`)
 //! - Unpacked MV2/MV3 extensions (`Extensions\<id>\<version>\manifest.json`)
-//! - Local profile hint (`Preferences` JSON, strictly local)
+//! - Local profile hint (`Preferences` JSON, strictly local; zero credential decryption)
 //! Zero external Rust dependencies.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -14,6 +15,14 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use crate::extstore;
 use crate::json::{Json, parse_json};
 use crate::store;
+
+const MAX_JSON_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_HISTORY_DB_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BM_DEPTH: usize = 32;
+const MAX_SCANNED_EXTS: usize = 200;
+
+static TMP_IMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const INTERNAL_EXTENSION_IDS: [&str; 6] = [
     "kobpadkdbgcmcfbdeendnncekihhkjii",
@@ -23,6 +32,14 @@ const INTERNAL_EXTENSION_IDS: [&str; 6] = [
     "inomeogfingihgjfjlpeplalcfajhgai",
     "ghbmnnjooekpmoecnnnilnnbdlolhkhi",
 ];
+
+fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
 
 pub fn is_internal_or_system_extension(ext_id: &str, name: &str, manifest: Option<&Json>) -> bool {
     let id_low = ext_id.trim().to_ascii_lowercase();
@@ -51,7 +68,7 @@ pub fn is_internal_or_system_extension_dir(dir: &Path) -> bool {
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let raw = std::fs::read_to_string(dir.join("manifest.json")).ok();
+    let raw = read_text_capped(&dir.join("manifest.json"), MAX_MANIFEST_BYTES);
     let j = raw.as_deref().and_then(|r| parse_json(r).ok());
     is_internal_or_system_extension(ext_id, &name, j.as_ref())
 }
@@ -133,7 +150,7 @@ pub fn detect_browsers() -> Vec<BrowserSource> {
 
 /// Recursively extracts `(name, url)` pairs from a Chromium `Bookmarks` JSON file.
 pub fn read_chromium_bookmarks(path: &Path) -> Vec<(String, String)> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(raw) = read_text_capped(path, MAX_JSON_FILE_BYTES) else {
         return Vec::new();
     };
     let Ok(root_json) = parse_json(&raw) else {
@@ -142,20 +159,23 @@ pub fn read_chromium_bookmarks(path: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(roots) = root_json.get("roots").and_then(Json::as_obj) {
         for (_, node) in roots {
-            collect_bm_node(node, &mut out);
+            collect_bm_node(node, &mut out, 0);
         }
     }
     out
 }
 
-fn collect_bm_node(node: &Json, out: &mut Vec<(String, String)>) {
-    if out.len() >= 500 {
+fn collect_bm_node(node: &Json, out: &mut Vec<(String, String)>, depth: usize) {
+    if out.len() >= 500 || depth > MAX_BM_DEPTH {
         return;
     }
     if let Some(t) = node.get("type").and_then(Json::as_str) {
         if t == "url" {
             if let Some(url) = node.get("url").and_then(Json::as_str) {
-                if url.starts_with("http://") || url.starts_with("https://") {
+                if url.len() <= 2048
+                    && !url.chars().any(|c| c.is_control())
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
                     let name = node
                         .get("name")
                         .and_then(Json::as_str)
@@ -169,14 +189,33 @@ fn collect_bm_node(node: &Json, out: &mut Vec<(String, String)>) {
     }
     if let Some(children) = node.get("children").and_then(Json::as_arr) {
         for ch in children {
-            collect_bm_node(ch, out);
+            collect_bm_node(ch, out, depth + 1);
+        }
+    }
+}
+
+struct TempDbGuard {
+    base: PathBuf,
+}
+
+impl Drop for TempDbGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.base);
+        let base_s = self.base.to_string_lossy();
+        for suf in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{base_s}{suf}"));
         }
     }
 }
 
 type FnOpenV2 = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-type FnPrepareV2 =
-    unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type FnPrepareV2 = unsafe extern "C" fn(
+    *mut c_void,
+    *const c_char,
+    c_int,
+    *mut *mut c_void,
+    *mut *const c_char,
+) -> c_int;
 type FnStep = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnColumnText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 type FnFinalize = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -184,27 +223,39 @@ type FnClose = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 /// Reads Chromium's `History` SQLite database from a temporary copy via `winsqlite3.dll`
 /// so importing works even while Chrome/Edge is open and locking the file.
+/// Temp snapshots and sidecar files (`-wal`, `-shm`, `-journal`) are always cleaned up via RAII.
 pub fn read_chromium_history(path: &Path, limit: usize) -> Vec<String> {
-    if !path.is_file() {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_HISTORY_DB_BYTES {
         return Vec::new();
     }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = std::env::temp_dir().join(format!("lumen_imp_hist_{}_{stamp}.db", std::process::id()));
+    let seq = TMP_IMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "lumen_imp_hist_{}_{stamp}_{seq}.db",
+        std::process::id()
+    ));
+    let _guard = TempDbGuard { base: tmp.clone() };
     if std::fs::copy(path, &tmp).is_err() {
         return Vec::new();
     }
-    // Copy -wal/-shm sidecar files if present
-    for suf in ["-wal", "-shm"] {
+    // Copy -wal/-shm/-journal sidecar files if present and reasonably sized
+    for suf in ["-wal", "-shm", "-journal"] {
         let src_extra = PathBuf::from(format!("{}{suf}", path.to_string_lossy()));
-        if src_extra.is_file() {
-            let dst_extra = PathBuf::from(format!("{}{suf}", tmp.to_string_lossy()));
-            let _ = std::fs::copy(&src_extra, &dst_extra);
+        if let Ok(em) = std::fs::metadata(&src_extra) {
+            if em.is_file() && em.len() <= 32 * 1024 * 1024 {
+                let dst_extra = PathBuf::from(format!("{}{suf}", tmp.to_string_lossy()));
+                let _ = std::fs::copy(&src_extra, &dst_extra);
+            }
         }
     }
 
+    let cap = limit.min(1000);
     let mut urls = Vec::new();
     unsafe {
         let dll_w: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
@@ -234,22 +285,29 @@ pub fn read_chromium_history(path: &Path, limit: usize) -> Vec<String> {
                 if let Ok(c_path) = CString::new(tmp.to_string_lossy().as_bytes()) {
                     let mut db: *mut c_void = std::ptr::null_mut();
                     // SQLITE_OPEN_READONLY = 1
-                    if open_v2(c_path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 && !db.is_null() {
+                    if open_v2(c_path.as_ptr(), &mut db, 1, std::ptr::null()) == 0 && !db.is_null()
+                    {
                         let sql = format!(
-                            "SELECT url FROM urls WHERE url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT {}",
-                            limit.min(1000)
+                            "SELECT url FROM urls WHERE url LIKE 'http%' ORDER BY last_visit_time DESC LIMIT {cap}"
                         );
                         if let Ok(c_sql) = CString::new(sql) {
                             let mut stmt: *mut c_void = std::ptr::null_mut();
-                            if prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0
+                            if prepare_v2(db, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
+                                == 0
                                 && !stmt.is_null()
                             {
                                 // SQLITE_ROW = 100
-                                while step(stmt) == 100 {
+                                while urls.len() < cap && step(stmt) == 100 {
                                     let p = col_text(stmt, 0);
                                     if !p.is_null() {
                                         if let Ok(s) = CStr::from_ptr(p).to_str() {
-                                            urls.push(s.to_string());
+                                            if s.len() <= 2048
+                                                && !s.chars().any(|c| c.is_control())
+                                                && (s.starts_with("http://")
+                                                    || s.starts_with("https://"))
+                                            {
+                                                urls.push(s.to_string());
+                                            }
                                         }
                                     }
                                 }
@@ -263,21 +321,27 @@ pub fn read_chromium_history(path: &Path, limit: usize) -> Vec<String> {
             FreeLibrary(hmod);
         }
     }
-
-    let _ = std::fs::remove_file(&tmp);
-    for suf in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suf}", tmp.to_string_lossy()));
-    }
     urls
 }
 
 fn resolve_locale_msg(ext_dir: &Path, key: &str) -> Option<String> {
     let inner = key.strip_prefix("__MSG_")?.strip_suffix("__")?;
+    if inner.is_empty()
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
     for lang in ["en", "en_US", "en_GB"] {
         let p = ext_dir.join("_locales").join(lang).join("messages.json");
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        if let Some(raw) = read_text_capped(&p, MAX_MANIFEST_BYTES) {
             if let Ok(j) = parse_json(&raw) {
-                if let Some(msg) = j.get(inner).and_then(|v| v.get("message")).and_then(Json::as_str) {
+                if let Some(msg) = j
+                    .get(inner)
+                    .and_then(|v| v.get("message"))
+                    .and_then(Json::as_str)
+                {
                     return Some(msg.to_string());
                 }
             }
@@ -287,35 +351,36 @@ fn resolve_locale_msg(ext_dir: &Path, key: &str) -> Option<String> {
 }
 
 /// Discovers unpacked MV2/MV3 extensions in `Extensions\<id>\<version>\manifest.json`.
+/// Skips symlinks/junctions and caps total scanned entries.
 pub fn read_chromium_extensions(profile_dir: &Path) -> Vec<(String, String)> {
     let ext_root = profile_dir.join("Extensions");
     let Ok(rd) = std::fs::read_dir(&ext_root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in rd.flatten() {
-        let id_dir = entry.path();
-        if !id_dir.is_dir() {
+    for entry in rd.flatten().take(MAX_SCANNED_EXTS) {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
+        let id_dir = entry.path();
         let ext_id = entry.file_name().to_string_lossy().into_owned();
         if ext_id.eq_ignore_ascii_case("Temp") {
             continue;
         }
-        // Select the latest version directory
         let Ok(ver_rd) = std::fs::read_dir(&id_dir) else {
             continue;
         };
         let mut versions: Vec<PathBuf> = ver_rd
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
             .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join("manifest.json").is_file())
+            .filter(|p| p.join("manifest.json").is_file())
             .collect();
         versions.sort();
         let Some(latest) = versions.pop() else {
             continue;
         };
-        let Ok(raw) = std::fs::read_to_string(latest.join("manifest.json")) else {
+        let Some(raw) = read_text_capped(&latest.join("manifest.json"), MAX_MANIFEST_BYTES) else {
             continue;
         };
         let Ok(j) = parse_json(&raw) else {
@@ -341,12 +406,12 @@ pub fn read_chromium_extensions(profile_dir: &Path) -> Vec<(String, String)> {
 
 /// Reads the signed-in account name or email hint from Chromium `Preferences` JSON (local only).
 pub fn read_chromium_account(profile_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(profile_dir.join("Preferences")).ok()?;
+    let raw = read_text_capped(&profile_dir.join("Preferences"), MAX_JSON_FILE_BYTES)?;
     let j = parse_json(&raw).ok()?;
     if let Some(arr) = j.get("account_info").and_then(Json::as_arr) {
         if let Some(first) = arr.first() {
             if let Some(email) = first.get("email").and_then(Json::as_str) {
-                if !email.is_empty() {
+                if !email.is_empty() && email.len() <= 254 {
                     return Some(email.to_string());
                 }
             }
@@ -357,7 +422,7 @@ pub fn read_chromium_account(profile_dir: &Path) -> Option<String> {
         .and_then(|p| p.get("name"))
         .and_then(Json::as_str)
     {
-        if !name.is_empty() && name != "Person 1" {
+        if !name.is_empty() && name != "Person 1" && name.len() <= 128 {
             return Some(name.to_string());
         }
     }
@@ -376,7 +441,7 @@ pub fn import_bookmarks(src: &BrowserSource) -> ImportReport {
 
 pub fn import_history(src: &BrowserSource) -> ImportReport {
     let mut urls = read_chromium_history(&src.profile_dir.join("History"), 400);
-    urls.reverse(); // oldest -> newest order
+    urls.reverse();
     let added = store::add_history_bulk(&urls);
     ImportReport {
         browser_name: src.name.to_string(),
@@ -392,7 +457,11 @@ pub fn import_extensions(src: &BrowserSource) -> ImportReport {
     let existing = store::wv2_extension_dirs();
     let mut seen_names: std::collections::HashSet<String> = existing
         .iter()
-        .map(|d| extstore::read_manifest_name(Path::new(d), d).trim().to_ascii_lowercase())
+        .map(|d| {
+            extstore::read_manifest_name(Path::new(d), d)
+                .trim()
+                .to_ascii_lowercase()
+        })
         .collect();
     for (name, dir) in exts {
         let norm_name = name.trim().to_ascii_lowercase();
@@ -447,7 +516,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Extensions\\demoext\\1.0.0")).unwrap();
 
-        // 1) Synthetic Bookmarks JSON
         let bm_json = r#"{
           "roots": {
             "bookmark_bar": {
@@ -467,14 +535,12 @@ mod tests {
         assert_eq!(bms[0].0, "YouTube");
         assert_eq!(bms[1].1, "https://www.rust-lang.org/");
 
-        // 2) Synthetic MV3 extension
         let mf = r#"{"manifest_version":3,"name":"Demo AdBlocker","version":"1.0"}"#;
         std::fs::write(root.join("Extensions\\demoext\\1.0.0\\manifest.json"), mf).unwrap();
         let exts = read_chromium_extensions(&root);
         assert_eq!(exts.len(), 1);
         assert_eq!(exts[0].0, "Demo AdBlocker");
 
-        // 3) Real SQLite History DB written & read back via winsqlite3.dll
         let hist_db = root.join("History");
         unsafe {
             let dll_w: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
@@ -490,7 +556,6 @@ mod tests {
 
             let c_path = CString::new(hist_db.to_string_lossy().as_bytes()).unwrap();
             let mut db: *mut c_void = std::ptr::null_mut();
-            // SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE = 2 | 4 = 6
             assert_eq!(open_v2(c_path.as_ptr(), &mut db, 6, std::ptr::null()), 0);
             let sql = CString::new(
                 "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, last_visit_time INTEGER);\
@@ -499,7 +564,13 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                exec(db, sql.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
+                exec(
+                    db,
+                    sql.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
                 0
             );
             close(db);

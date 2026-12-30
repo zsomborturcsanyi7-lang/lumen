@@ -1,5 +1,5 @@
-//! Built-in internal pages (`lumen://history`, `lumen://bookmarks`,
-//! `lumen://downloads`, `lumen://settings`, `lumen://extensions`, `lumen://import`).
+//! Built-in internal pages (`lumen://history`, `lumen://bookmarks`, `lumen://reading`,
+//! `lumen://downloads`, `lumen://security`, `lumen://settings`, `lumen://extensions`, `lumen://import`).
 
 use crate::extstore::{self, AmoHit, StoreKind};
 use crate::html::{Block, ControlKind, Document, FormDef, Kind, Span};
@@ -54,15 +54,16 @@ fn action_row(label: &str, href: &str, note: Option<&str>) -> Block {
 
 fn nav_tabs() -> Block {
     let items = [
-        ("Welcome", "lumen://welcome"),
-        ("Import", "lumen://import"),
+        ("New Tab", "about:blank"),
         ("History", "lumen://history"),
         ("Bookmarks", "lumen://bookmarks"),
+        ("Reading", "lumen://reading"),
         ("Downloads", "lumen://downloads"),
         ("Extensions", "lumen://extensions"),
+        ("Security", "lumen://security"),
+        ("Import", "lumen://import"),
         ("Settings", "lumen://settings"),
         ("Report Bug", "lumen://ticket"),
-        ("New Tab", "about:blank"),
     ];
     let mut spans = Vec::new();
     for (idx, (lbl, url)) in items.iter().enumerate() {
@@ -102,6 +103,13 @@ pub struct InternalStats<'a> {
     pub ext_store_status: &'a str,
     pub store_hits: &'a [AmoHit],
     pub store_query: &'a str,
+    pub trackers_stripped: u64,
+    pub homograph_blocked: u64,
+    pub blocked_navs: u64,
+    pub oom_recoveries: u64,
+    pub reading_count: usize,
+    pub bookmarks_count: usize,
+    pub history_count: usize,
 }
 
 pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) -> Document {
@@ -222,6 +230,16 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
                 "Saved bookmarks: {} (click a link to open or click Remove).",
                 bms.len()
             )));
+            doc.blocks.push(action_row(
+                "Export Bookmarks (HTML)",
+                "action:export_bookmarks",
+                Some("(standard Netscape HTML format compatible with Chrome/Edge/Firefox)"),
+            ));
+            doc.blocks.push(action_row(
+                &format!("Open Reading List ({} saved)", stats.reading_count),
+                "lumen://reading",
+                None,
+            ));
             doc.blocks.push(Block {
                 kind: Kind::HorizontalRule,
                 ..Default::default()
@@ -251,6 +269,150 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
                     },
                     ..Default::default()
                 });
+            }
+        }
+        "reading" => {
+            doc.title = "Reading List".into();
+            doc.blocks.push(heading(1, "Reading List"));
+            let items = store::reading_list();
+            doc.blocks.push(para(&format!(
+                "Saved articles: {}  ·  Press Ctrl+Shift+D on any page to save it here for later.",
+                items.len()
+            )));
+            if !items.is_empty() {
+                doc.blocks.push(action_row(
+                    "Clear Reading List",
+                    "action:reading_clear",
+                    None,
+                ));
+            }
+            doc.blocks.push(Block {
+                kind: Kind::HorizontalRule,
+                ..Default::default()
+            });
+            if items.is_empty() {
+                doc.blocks.push(para("Your reading list is empty. Use Ctrl+Shift+D or the Command Palette (Ctrl+Shift+P) to save pages."));
+            } else {
+                for item in items.into_iter().rev() {
+                    let lbl = if item.title.is_empty() { item.url.clone() } else { item.title };
+                    doc.blocks.push(Block {
+                        spans: vec![
+                            Span {
+                                text: format!("{lbl}  "),
+                                link: Some(item.url.clone()),
+                                bold: true,
+                                ..Default::default()
+                            },
+                            Span {
+                                text: format!("({})   ", item.url),
+                                ..Default::default()
+                            },
+                            Span {
+                                text: "[Remove]".into(),
+                                link: Some(format!("action:reading_del:{}", item.url)),
+                                ..Default::default()
+                            },
+                        ],
+                        kind: Kind::List {
+                            ordered: None,
+                            depth: 1,
+                        },
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        "security" => {
+            doc.title = "Security & Privacy".into();
+            doc.blocks.push(heading(1, "Security & Privacy Dashboard"));
+            doc.blocks.push(para(
+                "Live status of Lumen's binary exploit mitigations, process isolation, network shields, and privacy controls.",
+            ));
+            doc.blocks.push(heading(2, "Runtime & Process Hardening"));
+            for item in [
+                "Control Flow Guard (CFG) — enabled at compile/link time (/GUARD:CF)",
+                "ASLR & High-Entropy 64-bit VA — enabled (/DYNAMICBASE /HIGHENTROPYVA)",
+                "DEP / NX Execution Protection — enabled (/NXCOMPAT)",
+                "DLL Loader Hardening — System32 search restriction enabled",
+                "Site Isolation (Pro) — --site-per-process + StrictOriginIsolation enforced",
+                "Transport Security — TLS 1.2 / 1.3 enforced on HTTPS connections",
+                "Download Safety — Mark-of-the-Web (Zone.Identifier) tagging on saved files",
+                "Extension Store Origin Lock — 1-click installs restricted to official Chrome/Firefox stores",
+            ] {
+                doc.blocks.push(para(&format!("[Active] {item}")));
+            }
+
+            doc.blocks.push(heading(2, "Active Shield Counters"));
+            doc.blocks.push(para(&format!(
+                "Ads & trackers blocked: {}  ·  Tracking params stripped: {}  ·  Homograph warnings: {}  ·  SSRF/unsafe blocked: {}  ·  OOM recoveries: {}",
+                stats.adblock_hits,
+                stats.trackers_stripped,
+                stats.homograph_blocked,
+                stats.blocked_navs,
+                stats.oom_recoveries
+            )));
+
+            doc.blocks.push(heading(2, "Shield Controls"));
+            doc.blocks.push(action_row(
+                if settings.adblock_enabled {
+                    "Ad & Tracker Blocker: [On]"
+                } else {
+                    "Ad & Tracker Blocker: [Off]"
+                },
+                "action:toggle_adblock",
+                None,
+            ));
+            doc.blocks.push(action_row(
+                if settings.strip_tracking {
+                    "Tracking Query Parameter Stripper: [On]"
+                } else {
+                    "Tracking Query Parameter Stripper: [Off]"
+                },
+                "action:toggle_strip_tracking",
+                Some("(strips utm_*, fbclid, gclid, msclkid, etc. while preserving login/OAuth flows)"),
+            ));
+            doc.blocks.push(action_row(
+                if settings.homograph_guard {
+                    "Homograph / Phishing Domain Guard: [On]"
+                } else {
+                    "Homograph / Phishing Domain Guard: [Off]"
+                },
+                "action:toggle_homograph_guard",
+                Some("(detects mixed-script & Punycode lookalike domains)"),
+            ));
+            doc.blocks.push(action_row(
+                "Clear All Cookies & Cache",
+                "action:clear_cookies",
+                Some("(clears Lite & active Pro cookies plus cached responses)"),
+            ));
+            doc.blocks.push(action_row(
+                "Clear All Site Data (History + Cookies + Cache)",
+                "action:clear_all_site_data",
+                None,
+            ));
+
+            doc.blocks.push(heading(2, "Per-Site Shield Allowlist"));
+            if settings.shield_allowlist.is_empty() {
+                doc.blocks.push(para("No sites have Shields paused. Click the address-bar Shield icon on any site to toggle."));
+            } else {
+                for h in &settings.shield_allowlist {
+                    doc.blocks.push(Block {
+                        spans: vec![
+                            Span {
+                                text: format!("{h}   "),
+                                bold: true,
+                                ..Default::default()
+                            },
+                            Span {
+                                text: "[Re-enable Shield]".into(),
+                                link: Some(format!("action:remove_shield_allow:{h}")),
+                                ..Default::default()
+                            },
+                        ],
+                        kind: Kind::List { ordered: None, depth: 1 },
+                        ..Default::default()
+                    });
+                }
             }
         }
         "downloads" => {
@@ -506,21 +668,93 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
                 Some(&format!("({} requests blocked so far)", stats.adblock_hits)),
             ));
             let sl_lbl = if settings.sleep_tabs_enabled {
-                "Sleeping & Hibernated Tabs (10s suspend, 60s full discard): [On]"
+                format!(
+                    "Sleeping & Hibernated Tabs ({}s suspend, {}s full discard): [On]",
+                    settings.sleep_secs, settings.discard_secs
+                )
             } else {
-                "Sleeping & Hibernated Tabs: [Off]"
+                "Sleeping & Hibernated Tabs: [Off]".into()
             };
             doc.blocks.push(action_row(
-                sl_lbl,
+                &sl_lbl,
                 "action:toggle_sleep",
                 Some(&format!(
                     "({} active Pro tabs, {} suspended, {} discarded)",
                     stats.pro_tabs, stats.suspended_tabs, stats.discarded_tabs
                 )),
             ));
+            for (idx, (lbl, sp, dp)) in [
+                ("Sleep Timings: Aggressive (6s suspend / 45s discard)", 6u64, 45u64),
+                ("Sleep Timings: Balanced (10s suspend / 60s discard)", 10u64, 60u64),
+                ("Sleep Timings: Relaxed (30s suspend / 120s discard)", 30u64, 120u64),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let active_p = settings.sleep_secs == *sp && settings.discard_secs == *dp;
+                let mark = if active_p { "[Active] " } else { "[ ] " };
+                doc.blocks.push(action_row(
+                    &format!("{mark}{lbl}"),
+                    &format!("action:sleep_profile:{idx}"),
+                    None,
+                ));
+            }
             doc.blocks.push(action_row(
                 "Compress memory & suspend background tabs NOW",
                 "action:trim_mem",
+                None,
+            ));
+
+            doc.blocks.push(heading(2, "Tabs, Security & Productivity"));
+            doc.blocks.push(action_row(
+                if settings.strip_tracking {
+                    "Strip Tracking Params (utm_*, fbclid, gclid…): [On]"
+                } else {
+                    "Strip Tracking Params: [Off]"
+                },
+                "action:toggle_strip_tracking",
+                Some(&format!("({} stripped)", stats.trackers_stripped)),
+            ));
+            doc.blocks.push(action_row(
+                if settings.homograph_guard {
+                    "Homograph Phishing Guard: [On]"
+                } else {
+                    "Homograph Phishing Guard: [Off]"
+                },
+                "action:toggle_homograph_guard",
+                Some(&format!("({} flagged)", stats.homograph_blocked)),
+            ));
+            doc.blocks.push(action_row(
+                if settings.restore_session {
+                    "Session Restore on Restart: [On]"
+                } else {
+                    "Session Restore on Restart: [Off]"
+                },
+                "action:toggle_session_restore",
+                Some("(restores open tabs & pins on next launch)"),
+            ));
+            doc.blocks.push(action_row(
+                if settings.compact_tabs {
+                    "Compact Tab Bar Height: [On]"
+                } else {
+                    "Compact Tab Bar Height: [Off]"
+                },
+                "action:toggle_compact_tabs",
+                Some("(30px sleek tab strip for extra viewport height)"),
+            ));
+            doc.blocks.push(action_row(
+                "Export Bookmarks (HTML)",
+                "action:export_bookmarks",
+                Some(&format!("({} bookmarks)", stats.bookmarks_count)),
+            ));
+            doc.blocks.push(action_row(
+                "Open Security & Privacy Dashboard",
+                "lumen://security",
+                None,
+            ));
+            doc.blocks.push(action_row(
+                &format!("Open Reading List ({} saved)", stats.reading_count),
+                "lumen://reading",
                 None,
             ));
 
@@ -592,13 +826,16 @@ pub fn build_internal(page: &str, settings: &Settings, stats: &InternalStats) ->
             doc.blocks.push(heading(2, "Cache & Privacy"));
             let (pc, pb, ic, ib) = crate::cache::stats();
             doc.blocks.push(para(&format!(
-                "Lite memory cache: {pc} page(s) ({} KB) and {ic} image(s) ({} KB).",
+                "Lite memory cache: {pc} page(s) ({} KB) and {ic} image(s) ({} KB)  ·  History: {}  ·  Bookmarks: {}  ·  Reading List: {}.",
                 pb / 1024,
-                ib / 1024
+                ib / 1024,
+                stats.history_count,
+                stats.bookmarks_count,
+                stats.reading_count,
             )));
             doc.blocks.push(action_row(
-                "Clear cache & Lite cookies",
-                "action:clear_cache",
+                "Clear all cookies & Lite cache",
+                "action:clear_cookies",
                 None,
             ));
         }

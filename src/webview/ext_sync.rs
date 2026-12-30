@@ -1,4 +1,6 @@
 //! Extension synchronization with the WebView2 profile via `wv2_staged`.
+//! Skips staging threads and `GetBrowserExtensions` IPC completely when no
+//! extensions are configured, keeping cold Pro startup fast and lean.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -51,7 +53,8 @@ impl WebViewManager {
     fn desired_extension_dirs() -> Vec<String> {
         let mut dirs = store::wv2_extension_dirs();
         if let Ok(env_dir) = std::env::var("LUMEN_WV2_EXT_DIR") {
-            if Path::new(&env_dir).join("manifest.json").exists() && !dirs.contains(&env_dir) {
+            let p = Path::new(&env_dir);
+            if p.is_dir() && p.join("manifest.json").exists() && !dirs.contains(&env_dir) {
                 dirs.push(env_dir);
             }
         }
@@ -60,9 +63,8 @@ impl WebViewManager {
 
     /// Returns `(original_dir, staged_dir)` pairs — the staged copy includes
     /// `/lumen_ext_bridge.js` and omits `_metadata`.
-    fn desired_extension_pairs() -> Vec<(String, String)> {
-        Self::desired_extension_dirs()
-            .into_iter()
+    fn stage_extension_pairs(dirs: Vec<String>) -> Vec<(String, String)> {
+        dirs.into_iter()
             .map(|orig| {
                 let staged = extbridge::stage_extension(Path::new(&orig))
                     .map(|p| p.to_string_lossy().into_owned())
@@ -176,11 +178,19 @@ impl WebViewManager {
                     "Extension load error ({orig_dir}): {hr:?}"
                 )));
             }
-            Self::add_staged_sequentially(prof_next.clone(), to_add_next.clone(), idx + 1, tx_next.clone());
+            Self::add_staged_sequentially(
+                prof_next.clone(),
+                to_add_next.clone(),
+                idx + 1,
+                tx_next.clone(),
+            );
             Ok(())
         }));
         unsafe {
-            if prof.AddBrowserExtension(PCWSTR(path_h.as_ptr()), &add_h).is_err() {
+            if prof
+                .AddBrowserExtension(PCWSTR(path_h.as_ptr()), &add_h)
+                .is_err()
+            {
                 Self::add_staged_sequentially(prof, to_add, idx + 1, tx);
             }
         }
@@ -319,10 +329,11 @@ impl WebViewManager {
                                 );
                             }
                         };
-                        let rh = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
-                            finish_rem();
-                            Ok(())
-                        }));
+                        let rh =
+                            BrowserExtensionRemoveCompletedHandler::create(Box::new(move |_| {
+                                finish_rem();
+                                Ok(())
+                            }));
                         if ext.Remove(&rh).is_err() {
                             if rem_pending.fetch_sub(1, Ordering::AcqRel) == 1 {
                                 if force_reload {
@@ -344,11 +355,19 @@ impl WebViewManager {
         }
     }
 
-    pub(super) fn spawn_stage_and_sync(&self) {
+    pub(super) fn spawn_stage_and_sync(&self, force_when_empty: bool) {
+        let dirs = Self::desired_extension_dirs();
+        if dirs.is_empty() {
+            if force_when_empty {
+                self.apply_staged_extensions(Vec::new());
+            }
+            return;
+        }
         let tx = self.staged_tx.clone();
         std::thread::spawn(move || {
-            let pairs = Self::desired_extension_pairs();
+            let pairs = Self::stage_extension_pairs(dirs);
             let _ = tx.send(pairs);
+            crate::net::notify_ui();
         });
     }
 
@@ -366,13 +385,15 @@ impl WebViewManager {
         if let Some(ref u) = initial_nav {
             Self::navigate_now(webview, u);
         }
-        self.spawn_stage_and_sync();
+        // Skip thread spawn + GetBrowserExtensions IPC completely when no extensions are enabled.
+        self.spawn_stage_and_sync(false);
     }
 
     pub fn sync_profile_extensions(&mut self) {
+        let had_loaded = !self.loaded_extensions.is_empty() || !self.ext_dir_ids.is_empty();
         self.loaded_extensions.clear();
         self.ext_dir_ids.clear();
-        self.spawn_stage_and_sync();
+        self.spawn_stage_and_sync(had_loaded);
     }
 
     pub fn install_extension_now(&self, dir: &str) -> Result<(), String> {

@@ -10,25 +10,43 @@
 //! idempotently into popup HTML and MV2 `background.page` HTML files, wiring
 //! `chrome.tabs` / `browser.tabs` queries and dynamic popup auto-sizing.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::extstore;
-use crate::json::{Json, app_dir, parse_json};
+use crate::json::{Json, app_dir, parse_json, write_atomic};
 
-pub const BRIDGE_VERSION: &str = "v4";
+pub const BRIDGE_VERSION: &str = "v5";
+
+const MAX_STAGE_DEPTH: usize = 24;
+const MAX_STAGE_FILES: usize = 4000;
+const MAX_STAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
 const BRIDGE_JS: &str = r#"(function(){
   if(window.__lumenExtBridgeLoaded)return;
   window.__lumenExtBridgeLoaded=true;
   var LS_URL='__tb_active_url',LS_TITLE='__tb_active_title',LS_TS='__tb_ts';
+  function isRealHttpUrl(s){
+    if(typeof s!=='string'||!s||s.length>4096)return false;
+    if(/[\x00-\x1f\x7f\\]/.test(s))return false;
+    try{
+      var p=new URL(s);
+      return p.protocol==='http:'||p.protocol==='https:';
+    }catch(_){return false;}
+  }
+  function cleanTitle(s){
+    if(typeof s!=='string')return '';
+    return s.replace(/[\x00-\x1f\x7f]/g,'').slice(0,512);
+  }
   var targetUrl='',targetTitle='',hasParam=false;
   try{
     var u=new URL(location.href);
     if(u.searchParams.has('__tb_url')){
       hasParam=true;
-      targetUrl=u.searchParams.get('__tb_url')||'';
-      targetTitle=u.searchParams.get('__tb_title')||'';
+      var rawU=u.searchParams.get('__tb_url')||'';
+      targetUrl=isRealHttpUrl(rawU)?rawU:'';
+      targetTitle=cleanTitle(u.searchParams.get('__tb_title')||'');
       u.searchParams.delete('__tb_url');
       u.searchParams.delete('__tb_title');
       try{
@@ -39,15 +57,13 @@ const BRIDGE_JS: &str = r#"(function(){
       try{history.replaceState(null,'',u.pathname+u.search+u.hash);}catch(_){}
     }else{
       try{
-        targetUrl=localStorage.getItem(LS_URL)||'';
-        targetTitle=localStorage.getItem(LS_TITLE)||'';
+        var savedU=localStorage.getItem(LS_URL)||'';
+        targetUrl=isRealHttpUrl(savedU)?savedU:'';
+        targetTitle=cleanTitle(localStorage.getItem(LS_TITLE)||'');
       }catch(_){}
     }
   }catch(_){}
 
-  function isRealHttpUrl(s){
-    return typeof s==='string'&&(s.indexOf('http://')===0||s.indexOf('https://')===0);
-  }
   function isInternalUrl(s){
     if(typeof s!=='string'||!s)return false;
     var l=s.toLowerCase();
@@ -105,8 +121,8 @@ const BRIDGE_JS: &str = r#"(function(){
   function pickBestTab(allTabs,tUrl,tTitle){
     var liveU=tUrl,liveT=tTitle;
     try{
-      if(!liveU){liveU=localStorage.getItem(LS_URL)||'';}
-      if(!liveT){liveT=localStorage.getItem(LS_TITLE)||'';}
+      if(!liveU){var s=localStorage.getItem(LS_URL)||'';liveU=isRealHttpUrl(s)?s:'';}
+      if(!liveT){liveT=cleanTitle(localStorage.getItem(LS_TITLE)||'');}
     }catch(_){}
     var tHost='';
     try{if(isRealHttpUrl(liveU))tHost=new URL(liveU).hostname;}catch(_){}
@@ -290,7 +306,7 @@ const BRIDGE_JS: &str = r#"(function(){
           if(de.scrollWidth>de.clientWidth)w=Math.max(w,de.scrollWidth);
           h=Math.max(h,de.scrollHeight||0);
         }
-        w=Math.ceil(w);h=Math.ceil(h);
+        w=Math.min(1600,Math.ceil(w));h=Math.min(1200,Math.ceil(h));
         if(w>=180&&h>=120&&(Math.abs(w-lastW)>4||Math.abs(h-lastH)>4)){
           lastW=w;lastH=h;
           window.chrome.webview.postMessage('lumen_ext_resize:'+w+'x'+h);
@@ -323,8 +339,7 @@ pub fn needs_profile_bridge_reload() -> bool {
 
 pub fn mark_profile_bridge_reloaded() {
     let root = staged_root();
-    let _ = std::fs::create_dir_all(&root);
-    let _ = std::fs::write(root.join("profile_bridge_ver.txt"), BRIDGE_VERSION);
+    let _ = write_atomic(&root.join("profile_bridge_ver.txt"), BRIDGE_VERSION.as_bytes());
 }
 
 fn fnv64_hex(s: &str) -> String {
@@ -336,19 +351,44 @@ fn fnv64_hex(s: &str) -> String {
     format!("{h:016x}")
 }
 
-fn manifest_stamp(orig_dir: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(orig_dir.join("manifest.json")).ok()?;
-    let len = meta.len();
+fn file_stamp(path: &Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    Some((len, mtime))
+    (meta.len(), mtime)
 }
 
-fn copy_tree_skip_metadata(src: &Path, dst: &Path) -> Result<(), String> {
+fn manifest_stamp(orig_dir: &Path) -> Option<(u64, u128)> {
+    let mf = orig_dir.join("manifest.json");
+    let meta = std::fs::metadata(&mf).ok()?;
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime))
+}
+
+fn copy_tree_skip_metadata(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    if depth > MAX_STAGE_DEPTH {
+        return Err("extension directory nesting too deep".into());
+    }
     std::fs::create_dir_all(dst).map_err(|e| format!("stage dir error: {e}"))?;
     let rd = std::fs::read_dir(src).map_err(|e| format!("stage read error ({:?}): {e}", src))?;
     for entry in rd.flatten() {
@@ -363,8 +403,14 @@ fn copy_tree_skip_metadata(src: &Path, dst: &Path) -> Result<(), String> {
             continue;
         };
         if ft.is_dir() {
-            copy_tree_skip_metadata(&sp, &dp)?;
+            copy_tree_skip_metadata(&sp, &dp, depth + 1, files, bytes)?;
         } else if ft.is_file() {
+            let fsize = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            *files += 1;
+            *bytes = bytes.saturating_add(fsize);
+            if *files > MAX_STAGE_FILES || *bytes > MAX_STAGE_BYTES {
+                return Err("extension exceeds staging limits".into());
+            }
             std::fs::copy(&sp, &dp).map_err(|e| format!("stage copy error ({name_str}): {e}"))?;
             if let Ok(m) = std::fs::metadata(&dp) {
                 let mut p = m.permissions();
@@ -378,57 +424,173 @@ fn copy_tree_skip_metadata(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn inject_bridge_script_into_html(html_path: &Path) -> Result<(), String> {
+/// Checks if an HTML file already contains a real `/lumen_ext_bridge.js` `<script` tag
+/// outside HTML comments (avoids false positives in comments).
+fn has_bridge_script_tag(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i..].starts_with(b"<!--") {
+            if let Some(end) = raw[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            return false;
+        }
+        if b[i] == b'<' {
+            if let Some(end) = b[i..].iter().position(|&c| c == b'>') {
+                let tag = &raw[i + 1..i + end];
+                let t = tag.trim_start();
+                if t.len() >= 6
+                    && t[..6].eq_ignore_ascii_case("script")
+                    && t.as_bytes()
+                        .get(6)
+                        .is_some_and(|c| c.is_ascii_whitespace())
+                    && tag.contains("/lumen_ext_bridge.js")
+                {
+                    return true;
+                }
+                i += end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Finds insertion offset immediately after `<head ...>` or `<!doctype ...>` outside comments,
+/// verifying exact tag name boundary so `<header>` is never matched.
+fn find_bridge_insert_offset(raw: &str) -> usize {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    let mut doctype_end: Option<usize> = None;
+    while i < b.len() {
+        if b[i..].starts_with(b"<!--") {
+            if let Some(end) = raw[i + 4..].find("-->") {
+                i += 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if b[i] == b'<' {
+            let Some(rel_gt) = b[i..].iter().position(|&c| c == b'>') else {
+                break;
+            };
+            let inside = raw[i + 1..i + rel_gt].trim_start();
+            let ib = inside.as_bytes();
+            if ib.len() >= 4
+                && ib[..4].eq_ignore_ascii_case(b"head")
+                && ib
+                    .get(4)
+                    .is_none_or(|&c| c.is_ascii_whitespace() || c == b'/')
+            {
+                return i + rel_gt + 1;
+            }
+            if doctype_end.is_none()
+                && ib.len() >= 8
+                && ib[..8].eq_ignore_ascii_case(b"!doctype")
+                && ib.get(8).is_some_and(|&c| c.is_ascii_whitespace())
+            {
+                doctype_end = Some(i + rel_gt + 1);
+            }
+            i += rel_gt + 1;
+            continue;
+        }
+        i += 1;
+    }
+    doctype_end.unwrap_or(0)
+}
+
+fn inject_bridge_script_into_html(stage_root: &Path, html_path: &Path) -> Result<(), String> {
     if !html_path.is_file() {
         return Ok(());
     }
-    let raw = std::fs::read_to_string(html_path)
+    // Verify resolved path stays strictly inside `stage_root`
+    let root_canon = std::fs::canonicalize(stage_root)
+        .map_err(|e| format!("stage root canonicalize error: {e}"))?;
+    let file_canon = std::fs::canonicalize(html_path)
+        .map_err(|e| format!("HTML canonicalize error: {e}"))?;
+    if !file_canon.starts_with(&root_canon) {
+        return Err("refused bridge injection outside staged extension dir".into());
+    }
+
+    let raw = std::fs::read_to_string(&file_canon)
         .map_err(|e| format!("HTML read error ({:?}): {e}", html_path))?;
-    if raw.contains("lumen_ext_bridge.js") {
+    if has_bridge_script_tag(&raw) {
         return Ok(());
     }
     let tag = "<script src=\"/lumen_ext_bridge.js\"></script>";
-    let lower = raw.to_ascii_lowercase();
-    let insert_at = if let Some(hpos) = lower.find("<head") {
-        if let Some(gt) = lower[hpos..].find('>') {
-            hpos + gt + 1
-        } else {
-            0
-        }
-    } else if let Some(dpos) = lower.find("<!doctype") {
-        if let Some(gt) = lower[dpos..].find('>') {
-            dpos + gt + 1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    let insert_at = find_bridge_insert_offset(&raw);
     let mut patched = String::with_capacity(raw.len() + tag.len() + 2);
     patched.push_str(&raw[..insert_at]);
     patched.push_str(tag);
     patched.push_str(&raw[insert_at..]);
-    std::fs::write(html_path, patched).map_err(|e| format!("HTML write error ({:?}): {e}", html_path))
+    write_atomic(&file_canon, patched.as_bytes())
+}
+
+fn is_windows_reserved_stem(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn clean_rel_html_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_start_matches("./")
-        .trim_start_matches('/');
-    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+    let no_q = raw.split(['?', '#']).next().unwrap_or("").trim();
+    if no_q.contains("://") || no_q.starts_with("//") || no_q.contains(':') {
+        return None;
+    }
+    let trimmed = no_q.trim_start_matches("./").trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return None;
     }
     let mut pb = PathBuf::new();
     for seg in trimmed.split('/') {
-        if !seg.is_empty() {
-            pb.push(seg);
+        if seg.is_empty() {
+            continue;
         }
+        if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') || is_windows_reserved_stem(seg) {
+            return None;
+        }
+        pb.push(seg);
     }
-    if pb.as_os_str().is_empty() {
+    if pb.as_os_str().is_empty()
+        || pb.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
         None
     } else {
         Some(pb)
@@ -436,7 +598,11 @@ fn clean_rel_html_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn background_page_path(manifest_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(manifest_dir.join("manifest.json")).ok()?;
+    let mf = manifest_dir.join("manifest.json");
+    if std::fs::metadata(&mf).ok()?.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(mf).ok()?;
     let j = parse_json(&raw).ok()?;
     j.get("background")
         .and_then(|bg| bg.get("page"))
@@ -448,13 +614,29 @@ fn background_page_path(manifest_dir: &Path) -> Option<String> {
 /// `lumen_ext_bridge.js`, and idempotently wires popup + MV2 background HTML files.
 pub fn stage_extension(orig_dir: &Path) -> Result<PathBuf, String> {
     let Some((m_len, m_mtime)) = manifest_stamp(orig_dir) else {
-        return Err("missing manifest.json".into());
+        return Err("missing or oversized manifest.json".into());
     };
+    let orig_ui = extstore::read_manifest_ui(orig_dir);
+    let orig_pop_rel = orig_ui.popup.as_deref().and_then(clean_rel_html_path);
+    let orig_bg_rel = background_page_path(orig_dir)
+        .as_deref()
+        .and_then(clean_rel_html_path);
+    let (p_len, p_mtime) = orig_pop_rel
+        .as_ref()
+        .map(|r| file_stamp(&orig_dir.join(r)))
+        .unwrap_or((0, 0));
+    let (b_len, b_mtime) = orig_bg_rel
+        .as_ref()
+        .map(|r| file_stamp(&orig_dir.join(r)))
+        .unwrap_or((0, 0));
+
     let orig_str = orig_dir.to_string_lossy().into_owned();
     let orig_low = orig_str.trim().to_ascii_lowercase();
     let dest = staged_root().join(fnv64_hex(&orig_low));
     let meta_path = dest.join("lumen_ext_bridge.meta");
-    let expected_meta = format!("{BRIDGE_VERSION}\n{orig_low}\n{m_len}\n{m_mtime}");
+    let expected_meta = format!(
+        "{BRIDGE_VERSION}\n{orig_low}\n{m_len}\n{m_mtime}\n{p_len}\n{p_mtime}\n{b_len}\n{b_mtime}"
+    );
 
     if dest.join("manifest.json").is_file() && dest.join("lumen_ext_bridge.js").is_file() {
         if let Ok(saved) = std::fs::read_to_string(&meta_path) {
@@ -465,22 +647,24 @@ pub fn stage_extension(orig_dir: &Path) -> Result<PathBuf, String> {
     }
 
     let _ = std::fs::remove_dir_all(&dest);
-    copy_tree_skip_metadata(orig_dir, &dest)?;
-    std::fs::write(dest.join("lumen_ext_bridge.js"), BRIDGE_JS)
-        .map_err(|e| format!("bridge JS write error: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        copy_tree_skip_metadata(orig_dir, &dest, 0, &mut files, &mut bytes)?;
+        write_atomic(&dest.join("lumen_ext_bridge.js"), BRIDGE_JS.as_bytes())?;
 
-    let ui = extstore::read_manifest_ui(&dest);
-    if let Some(pop) = ui.popup.as_deref().and_then(clean_rel_html_path) {
-        inject_bridge_script_into_html(&dest.join(pop))?;
+        if let Some(pop) = orig_pop_rel {
+            inject_bridge_script_into_html(&dest, &dest.join(pop))?;
+        }
+        if let Some(bg) = orig_bg_rel {
+            inject_bridge_script_into_html(&dest, &dest.join(bg))?;
+        }
+        write_atomic(&meta_path, expected_meta.as_bytes())
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(e);
     }
-    if let Some(bg) = background_page_path(&dest)
-        .as_deref()
-        .and_then(clean_rel_html_path)
-    {
-        inject_bridge_script_into_html(&dest.join(bg))?;
-    }
-
-    let _ = std::fs::write(meta_path, expected_meta);
     Ok(dest)
 }
 
@@ -521,11 +705,9 @@ mod tests {
         assert!(patched.contains("<script src=\"/lumen_ext_bridge.js\"></script>"));
         assert_eq!(patched.matches("lumen_ext_bridge.js").count(), 1);
 
-        // Original directory remains completely untouched
         let orig_after = std::fs::read_to_string(src.join("interface/popup/cookie-list.html")).unwrap();
         assert_eq!(orig_after, orig_html);
 
-        // Second call hits cache and stays idempotent
         let staged2 = stage_extension(&src).unwrap();
         assert_eq!(staged, staged2);
         let patched2 = std::fs::read_to_string(staged.join("interface/popup/cookie-list.html")).unwrap();
@@ -544,15 +726,27 @@ mod tests {
         )
         .unwrap();
         std::fs::write(src.join("background.html"), "<html><head></head><body></body></html>").unwrap();
-        std::fs::write(src.join("popup-fenix.html"), "<!DOCTYPE html><html><body>OK</body></html>").unwrap();
+        std::fs::write(src.join("popup-fenix.html"), "<!DOCTYPE html><html><body><header>H</header></body></html>").unwrap();
 
         let staged = stage_extension(&src).unwrap();
         let bg = std::fs::read_to_string(staged.join("background.html")).unwrap();
         let pop = std::fs::read_to_string(staged.join("popup-fenix.html")).unwrap();
         assert!(bg.contains("/lumen_ext_bridge.js"));
         assert!(pop.contains("/lumen_ext_bridge.js"));
+        // Must insert after <!DOCTYPE html>, NOT inside <header>
+        assert!(pop.find("/lumen_ext_bridge.js").unwrap() < pop.find("<header>").unwrap());
 
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&staged);
+    }
+
+    #[test]
+    fn traversal_and_comment_edge_cases() {
+        assert!(clean_rel_html_path("../evil.html").is_none());
+        assert!(clean_rel_html_path("C:evil.html").is_none());
+        assert!(clean_rel_html_path("CON.html").is_none());
+        assert!(clean_rel_html_path("//evil.com/a.html").is_none());
+        assert!(!has_bridge_script_tag("<!-- lumen_ext_bridge.js --><html></html>"));
+        assert!(has_bridge_script_tag("<script src=\"/lumen_ext_bridge.js\"></script>"));
     }
 }

@@ -16,8 +16,13 @@ use crate::store;
 use crate::theme::Theme;
 use crate::ui::anim::AnimState;
 use crate::ui::hit::{ContextMenu, HoverTarget, OmniSuggestion};
-use crate::ui::{EngineMode, Fonts, FormBox, HrBox, ImageBox, RenderedLine, TableRowBox, search_left_x, top_h};
-use crate::webview::{WebViewManager, WvEvent};
+use crate::ui::{EngineMode, Fonts, FormBox, HrBox, ImageBox, RenderedLine, TableRowBox, host_of, search_left_x, top_h_for};
+use crate::{security, webview::{WebViewManager, WvEvent}};
+
+pub fn skip_session() -> bool {
+    matches!(std::env::var("LUMEN_SKIP_ONBOARD").as_deref(), Ok(v) if v != "0")
+        || std::env::var("LUMEN_METRICS_FILE").is_ok()
+}
 
 pub struct Tab {
     pub id: u64,
@@ -26,6 +31,11 @@ pub struct Tab {
     pub discarded: bool,
     pub playing_audio: bool,
     pub keep_awake: bool,
+    pub pinned: bool,
+    pub muted: bool,
+    pub shield_paused: bool,
+    pub trackers_stripped: u32,
+    pub security_warning: Option<String>,
     pub url: String,
     pub final_url: String,
     pub title: String,
@@ -61,6 +71,11 @@ impl Tab {
             discarded: false,
             playing_audio: false,
             keep_awake: false,
+            pinned: false,
+            muted: false,
+            shield_paused: false,
+            trackers_stripped: 0,
+            security_warning: None,
             final_url: url.clone(),
             url: url.clone(),
             title: String::new(),
@@ -163,6 +178,13 @@ pub struct State {
     pub profile_open: bool,
     pub ext_popup_open: bool,
     pub bm_overflow_open: bool,
+    pub shield_popup_open: bool,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_sel: usize,
+    pub toast_msg: String,
+    pub toast_is_err: bool,
+    pub toast_until: Option<Instant>,
     pub context_menu: Option<ContextMenu>,
     pub last_ctx_kind: &'static str,
     pub last_ctx_items: usize,
@@ -176,6 +198,10 @@ pub struct State {
     pub ext_rx: Receiver<ExtJobResult>,
     pub browser_rx: Receiver<Vec<crate::import::BrowserSource>>,
     pub mem_rx: Receiver<(f64, f64, usize)>,
+    pub history_rx: Receiver<Vec<String>>,
+    pub warmup_done_rx: Receiver<()>,
+    pub history_cache: Vec<String>,
+    pub history_loaded: bool,
     pub favicons: HashMap<String, DecodedImage>,
     pub fav_pending: HashSet<String>,
     pub size: (i32, i32),
@@ -233,6 +259,9 @@ pub struct State {
     pub cdp_purges: u64,
     pub oom_guard: crate::memopt::OomGuard,
     pub oom_recoveries: u64,
+    pub tracking_stripped: u64,
+    pub homograph_blocked: u64,
+    pub is_minimized: bool,
     pub ext_ui_opened: u64,
     pub google_session_active: bool,
     pub store_installed: u64,
@@ -247,7 +276,117 @@ pub struct State {
 
 impl State {
     pub fn top_h(&self) -> i32 {
-        top_h(self.dpi)
+        top_h_for(self.dpi, self.settings.compact_tabs)
+    }
+
+    pub fn push_toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast_msg = msg.into();
+        self.toast_is_err = is_err;
+        self.toast_until = Some(Instant::now() + std::time::Duration::from_millis(3200));
+        self.anim.on_toast_push();
+    }
+
+    pub fn toast_active(&self) -> bool {
+        self.toast_until.is_some_and(|u| Instant::now() < u)
+    }
+
+    pub fn ensure_history_loaded(&mut self) {
+        if !self.history_loaded {
+            if let Ok(list) = self.history_rx.try_recv() {
+                self.history_cache = list;
+                self.history_loaded = true;
+            } else {
+                self.history_cache = store::history();
+                self.history_loaded = true;
+            }
+        }
+    }
+
+    pub fn record_history(&mut self, url: &str) {
+        if url == "about:blank" || url.starts_with("lumen://") || url.is_empty() {
+            return;
+        }
+        store::add_history(url);
+        if self.history_loaded {
+            if self.history_cache.last().map(|s| s.as_str()) != Some(url) {
+                self.history_cache.push(url.to_string());
+                if self.history_cache.len() > 1000 {
+                    let drop_n = self.history_cache.len() - 1000;
+                    self.history_cache.drain(..drop_n);
+                }
+            }
+        }
+    }
+
+    pub fn clear_history_all(&mut self) {
+        store::clear_history();
+        self.history_cache.clear();
+        self.history_loaded = true;
+    }
+
+    pub fn is_host_shield_paused(&self, host: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        !h.is_empty() && self.settings.shield_allowlist.iter().any(|x| x == &h)
+    }
+
+    pub fn sync_tab_security(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let u = if !tab.final_url.is_empty() && tab.final_url != "about:blank" {
+            tab.final_url.clone()
+        } else {
+            tab.url.clone()
+        };
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            let t = &mut self.tabs[tab_idx];
+            t.shield_paused = false;
+            t.security_warning = None;
+            return;
+        }
+        let h = host_of(&u).trim().to_ascii_lowercase();
+        let paused = self.is_host_shield_paused(&h);
+        let homo = self.settings.homograph_guard && security::is_suspicious_homograph(&h);
+        let t = &mut self.tabs[tab_idx];
+        t.shield_paused = paused;
+        if homo {
+            t.security_warning = Some(format!(
+                "Suspicious look-alike domain (IDN homograph): {h}"
+            ));
+        } else if t
+            .security_warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("Suspicious look-alike"))
+        {
+            t.security_warning = None;
+        }
+    }
+
+    pub fn save_session_if_enabled(&self) {
+        if !self.settings.restore_session || skip_session() {
+            return;
+        }
+        let items: Vec<(String, bool)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let u = if t.is_new_tab() {
+                    "about:blank".to_string()
+                } else if !t.final_url.is_empty() {
+                    t.final_url.clone()
+                } else {
+                    t.url.clone()
+                };
+                if u.is_empty() {
+                    None
+                } else {
+                    Some((u, t.pinned))
+                }
+            })
+            .collect();
+        if !items.is_empty() {
+            store::save_session(&items);
+        }
     }
 
     pub fn tab_idx_by_id(&self, id: u64) -> Option<usize> {
@@ -268,7 +407,11 @@ impl State {
             || self.profile_open
             || self.ext_popup_open
             || self.bm_overflow_open
-            || (self.url_focus && !self.omni_suggestions.is_empty())
+            || self.shield_popup_open
+            || self.palette_open
+            || (self.url_focus
+                && !self.omni_suggestions.is_empty()
+                && (!self.tabs[self.active].is_new_tab() || !self.tabs[self.active].url.is_empty()))
             || self.context_menu.is_some()
     }
 
@@ -277,6 +420,8 @@ impl State {
             || self.profile_open
             || self.ext_popup_open
             || self.bm_overflow_open
+            || self.shield_popup_open
+            || self.palette_open
             || self.context_menu.is_some()
     }
 
@@ -285,6 +430,8 @@ impl State {
         self.profile_open = false;
         self.ext_popup_open = false;
         self.bm_overflow_open = false;
+        self.shield_popup_open = false;
+        self.palette_open = false;
         self.context_menu = None;
     }
 
@@ -344,13 +491,20 @@ impl State {
     }
 
     pub fn focus_host_window(&self) {
+        if std::env::var("LUMEN_QUIET").is_ok() || std::env::var("LUMEN_OFFSCREEN").is_ok() {
+            return;
+        }
         unsafe {
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
         }
     }
 
     pub fn sync_webview(&mut self) {
-        let idx = self.active;
+        if self.tabs.is_empty() {
+            return;
+        }
+        let idx = self.active.min(self.tabs.len() - 1);
+        self.active = idx;
         if self.tabs[idx].engine == EngineMode::Pro && self.tabs[idx].discarded {
             self.tabs[idx].discarded = false;
             self.tabs[idx].loading = true;
@@ -371,6 +525,11 @@ impl State {
     }
 
     pub fn internal_stats(&self) -> InternalStats<'_> {
+        let hist_cnt = if self.history_loaded {
+            self.history_cache.len()
+        } else {
+            store::history().len()
+        };
         InternalStats {
             wv2_loaded_exts: &self.wv.loaded_extensions,
             adblock_hits: self.wv.adblock_count(),
@@ -387,6 +546,13 @@ impl State {
             ext_store_status: &self.ext_store_status,
             store_hits: &self.store_hits,
             store_query: &self.store_query,
+            trackers_stripped: self.tracking_stripped,
+            homograph_blocked: self.homograph_blocked,
+            blocked_navs: self.blocked,
+            oom_recoveries: self.oom_recoveries,
+            reading_count: store::reading_list().len(),
+            bookmarks_count: self.bookmarks.len(),
+            history_count: hist_cnt,
         }
     }
 
@@ -482,6 +648,8 @@ fn serde_string(s: &str) -> String {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -498,11 +666,19 @@ mod tests {
     fn new_tab_tracks_final_blank_url_while_typing() {
         let mut t = Tab::new(1, "about:blank".into());
         assert!(t.is_new_tab());
+        assert!(!t.pinned);
+        assert!(!t.muted);
+        assert!(t.security_warning.is_none());
         t.url.clear();
         assert!(t.is_new_tab());
         t.url.push_str("rust");
         assert!(t.is_new_tab());
         t.final_url = "https://www.google.com/search?q=rust".into();
         assert!(!t.is_new_tab());
+    }
+
+    #[test]
+    fn serde_string_escapes_control_chars() {
+        assert_eq!(serde_string("a\"b\\c\n\r\t\x01"), "\"a\\\"b\\\\c\\n\\r\\t\\u0001\"");
     }
 }

@@ -2,6 +2,7 @@
 //! find-in-page, omnibox suggestions, and right-click context menus) — zero emoji, smooth slide-in.
 
 use std::ffi::c_void;
+use std::time::Instant;
 
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{HDC, SelectObject};
@@ -9,14 +10,18 @@ use windows_sys::Win32::Graphics::Gdi::{HDC, SelectObject};
 use crate::app::state::State;
 use crate::theme::{blend, rgb};
 
+use super::anim::ease_out_cubic;
 use super::hit::{
-    HoverTarget, ext_popup_visible_count, field_rect, visible_bookmarks_count,
+    HoverTarget, ext_popup_visible_count, field_rect, palette_items, palette_rect,
+    shield_popup_rect, visible_bookmarks_count,
 };
 use super::icons::{Icon, draw_icon};
 use super::{
-    bar_h, draw_bitmap_fit, fill_rect, fill_round, fill_round_border, fill_round_shadow, hline,
-    host_of, sc, tab_h, text_at, text_width, top_h,
+    bar_h, draw_bitmap_fit, fill_rect, fill_round, fill_round_border, fill_round_shadow,
+    fmt_pair_u64, fmt_prefix_suffix_u64, hline, host_slice, sc, tab_h_for, text_at, text_width,
 };
+
+pub const SHIELD_ROW_COUNT: usize = 5;
 
 // First 4 items preserve standard test compatibility order.
 pub const MENU_ITEMS: [(Icon, &str); 16] = [
@@ -52,9 +57,9 @@ pub const PROFILE_ITEMS: [(Icon, &str, &str); 8] = [
 pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
     let th = s.theme;
     let dpi = s.dpi;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
-    let top = top_h(dpi);
+    let top = s.top_h();
     let fonts = s.fonts_ref();
     let ht = s.anim.hover_t;
     let pt = s.anim.popup_t;
@@ -75,9 +80,9 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
             fill_round_border(hdc, &fr_box, th.popup_bg, th.border_focus, 1, 8);
             SelectObject(hdc, fonts.ui as *mut c_void);
             let shown = if s.find_query.is_empty() {
-                "Find in page…".to_string()
+                "Find in page…"
             } else {
-                s.find_query.clone()
+                s.find_query.as_str()
             };
             text_at(
                 hdc,
@@ -85,7 +90,7 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
                 fy + 6,
                 sc(160, dpi),
                 sc(24, dpi),
-                &shown,
+                shown,
                 if s.find_query.is_empty() { th.dim } else { th.text },
                 false,
             );
@@ -103,18 +108,22 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
                 );
             }
             SelectObject(hdc, fonts.ui_small as *mut c_void);
+            let mut cnt_buf = [0u8; 32];
             let cnt = if s.find_matches == 0 {
-                "0/0".to_string()
+                "0/0"
             } else {
-                format!("{}/{}", s.find_idx + 1, s.find_matches)
+                fmt_pair_u64(&mut cnt_buf, (s.find_idx + 1) as u64, b'/', s.find_matches as u64)
             };
-            text_at(hdc, fx + sc(174, dpi), fy + 6, sc(52, dpi), sc(24, dpi), &cnt, th.dim, true);
+            text_at(hdc, fx + sc(174, dpi), fy + 6, sc(52, dpi), sc(24, dpi), cnt, th.dim, true);
             draw_icon(hdc, Icon::ChevronUp, fx + sc(242, dpi), fy + sc(18, dpi), super::golden(sc(22, dpi)), th.icon);
             draw_icon(hdc, Icon::ChevronDown, fx + sc(268, dpi), fy + sc(18, dpi), super::golden(sc(22, dpi)), th.icon);
             draw_icon(hdc, Icon::Close, fx + sc(296, dpi), fy + sc(18, dpi), super::golden(sc(20, dpi)), th.icon);
         }
 
-        if s.url_focus && !s.omni_suggestions.is_empty() {
+        let show_omni = s.url_focus
+            && !s.omni_suggestions.is_empty()
+            && (!s.tabs[s.active].is_new_tab() || !s.tabs[s.active].url.is_empty());
+        if show_omni {
             let (field_x, field_w) = field_rect(w, dpi);
             let oy = th_px + bh_px - 4;
             let row_h = sc(30, dpi);
@@ -198,14 +207,15 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
                 false,
             );
             SelectObject(hdc, fonts.ui_small as *mut c_void);
-            let sub_e = format!("{} active · Click to open popup UI", ext_cnt);
+            let mut sub_buf = [0u8; 40];
+            let sub_e = fmt_prefix_suffix_u64(&mut sub_buf, b"", ext_cnt as u64, b" active \xC2\xB7 Click to open UI");
             text_at(
                 hdc,
                 px + sc(48, dpi),
                 py + sc(32, dpi),
                 sc(240, dpi),
                 sc(18, dpi),
-                &sub_e,
+                sub_e,
                 th.dim,
                 false,
             );
@@ -447,7 +457,7 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
                 if s.hover == HoverTarget::BookmarkOverflowItem(idx) {
                     fill_round(hdc, &ir, blend(th.popup_bg, th.hover_bg, ht), 6);
                 }
-                let b_host = host_of(&b.url).to_ascii_lowercase();
+                let b_host = host_slice(&b.url).to_ascii_lowercase();
                 if let Some(fav) = s.favicons.get(&b_host) {
                     draw_bitmap_fit(
                         hdc,
@@ -626,6 +636,14 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
             }
         }
 
+        if s.shield_popup_open {
+            paint_shield_popup(s, hdc, w, dpi, th_px, bh_px);
+        }
+
+        if s.palette_open {
+            paint_command_palette(s, hdc, w, h, dpi);
+        }
+
         if let Some(ref hu) = s.hover_url {
             SelectObject(hdc, fonts.ui_small as *mut c_void);
             let bw = (text_width(hdc, hu) + 24).min(w / 2).max(120);
@@ -638,5 +656,264 @@ pub unsafe fn paint_overlays(s: &State, hdc: HDC, w: i32, h: i32) {
             fill_round_border(hdc, &br, th.popup_bg, th.border, 1, 6);
             text_at(hdc, 14, h - 25, bw - 16, 20, hu, th.dim, false);
         }
+
+        paint_toast(s, hdc, w, h, dpi);
+    }
+}
+
+pub unsafe fn paint_shield_popup(s: &State, hdc: HDC, w: i32, dpi: i32, th_px: i32, bh_px: i32) {
+    let th = s.theme;
+    let fonts = s.fonts_ref();
+    let ht = s.anim.hover_t;
+    let dy = ((1.0 - s.anim.shield_t) * sc(-8, dpi) as f32).round() as i32;
+    let (field_x, _) = field_rect(w, dpi);
+    let (px, py0, px1, py1) = shield_popup_rect(w, th_px, bh_px, dpi, field_x);
+    let py = py0 + dy;
+    let pw = px1 - px;
+    let pr = RECT { left: px, top: py, right: px1, bottom: py1 + dy };
+
+    let tab = &s.tabs[s.active];
+    let host = if tab.is_new_tab() {
+        "New Tab"
+    } else if tab.url.starts_with("lumen://") {
+        "Lumen Internal"
+    } else {
+        host_slice(&tab.url)
+    };
+    let is_http_web = tab.url.starts_with("http");
+    let (sh_icon, sh_clr, sh_label) = if tab.status.starts_with("BLOCKED") {
+        (Icon::ShieldAlert, th.danger, "Blocked Unsafe Target")
+    } else if tab.security_warning.is_some() {
+        (Icon::ShieldAlert, th.gold, "Homograph Warning")
+    } else if tab.shield_paused {
+        (Icon::ShieldAlert, th.gold, "Shield Paused on Site")
+    } else if tab.url.starts_with("http://") {
+        (Icon::ShieldAlert, th.gold, "Unencrypted HTTP")
+    } else {
+        (Icon::ShieldCheck, th.green, "Protected & Isolated")
+    };
+
+    unsafe {
+        fill_round_shadow(hdc, &pr, th.popup_bg, th.border, 14);
+        draw_icon(hdc, sh_icon, px + sc(26, dpi), py + sc(28, dpi), super::golden(sc(34, dpi)), sh_clr);
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        text_at(hdc, px + sc(48, dpi), py + sc(12, dpi), pw - sc(62, dpi), sc(20, dpi), host, th.text, false);
+        SelectObject(hdc, fonts.ui_small as *mut c_void);
+        text_at(hdc, px + sc(48, dpi), py + sc(31, dpi), pw - sc(62, dpi), sc(18, dpi), sh_label, sh_clr, false);
+
+        // Compact status badges row (TLS / Site Isolation / blocked stats)
+        let badges_y = py + sc(56, dpi);
+        let badge_h = sc(22, dpi);
+        let tls_lbl = if tab.url.starts_with("https://") {
+            "TLS 1.2/1.3"
+        } else if tab.url.starts_with("http://") {
+            "HTTP Only"
+        } else {
+            "Local Page"
+        };
+        let mut bx = px + sc(14, dpi);
+        let mut stats_buf = [0u8; 40];
+        let blocked_txt = fmt_prefix_suffix_u64(&mut stats_buf, b"Blocked: ", s.wv.adblock_count(), b"");
+        for (lbl, clr, icon_opt) in [
+            (
+                tls_lbl,
+                if tab.url.starts_with("https://") { th.green } else { th.dim },
+                if tab.url.starts_with("https://") { Some(Icon::Lock) } else { None },
+            ),
+            ("Site Isolation", th.accent, None),
+            (blocked_txt, th.text, None),
+        ] {
+            let icon_pad = if icon_opt.is_some() { sc(14, dpi) } else { 0 };
+            let bw = (text_width(hdc, lbl) + sc(16, dpi) + icon_pad).min(pw - sc(24, dpi));
+            if bx + bw > px1 - sc(10, dpi) {
+                break;
+            }
+            let br = RECT { left: bx, top: badges_y, right: bx + bw, bottom: badges_y + badge_h };
+            fill_round(hdc, &br, th.surface_hi, 7);
+            if let Some(ic) = icon_opt {
+                draw_icon(hdc, ic, br.left + sc(10, dpi), br.top + badge_h / 2, sc(11, dpi), clr);
+            }
+            text_at(hdc, br.left + icon_pad, br.top, bw - icon_pad, badge_h, lbl, clr, true);
+            bx += bw + sc(6, dpi);
+        }
+
+        hline(hdc, px + 12, py + sc(90, dpi), px1 - 12, th.border);
+
+        let rows: [(Icon, &str, &str, u32); SHIELD_ROW_COUNT] = [
+            (
+                if tab.shield_paused { Icon::ShieldCheck } else { Icon::ShieldAlert },
+                if !is_http_web {
+                    "Shield Active on Web Pages"
+                } else if tab.shield_paused {
+                    "Resume Shield on This Site"
+                } else {
+                    "Pause Shield on This Site"
+                },
+                if tab.shield_paused { "Paused" } else if is_http_web { "On" } else { "Auto" },
+                if tab.shield_paused { th.gold } else { th.green },
+            ),
+            (
+                Icon::Bolt,
+                "Strip Tracking Parameters",
+                if s.settings.strip_tracking { "On" } else { "Off" },
+                if s.settings.strip_tracking { th.green } else { th.dim },
+            ),
+            (
+                Icon::ShieldAlert,
+                "Homograph Phishing Guard",
+                if s.settings.homograph_guard { "On" } else { "Off" },
+                if s.settings.homograph_guard { th.green } else { th.dim },
+            ),
+            (Icon::ShieldCheck, "Security Dashboard", "Open", th.accent),
+            (Icon::Trash, "Clear Cookies & Cache", "Run", th.danger),
+        ];
+
+        let row_h = sc(32, dpi);
+        SelectObject(hdc, fonts.ui as *mut c_void);
+        for (i, (ico, lbl, state_lbl, sclr)) in rows.iter().enumerate() {
+            let iy = py + sc(104, dpi) + i as i32 * row_h;
+            let ir = RECT { left: px + 10, top: iy, right: px1 - 10, bottom: iy + row_h - 4 };
+            if s.hover == HoverTarget::ShieldItem(i) {
+                fill_round(hdc, &ir, blend(th.popup_bg, th.hover_bg, ht), 7);
+            }
+            let cy = (ir.top + ir.bottom) / 2;
+            draw_icon(hdc, *ico, ir.left + sc(13, dpi), cy, super::golden(row_h), *sclr);
+            text_at(hdc, ir.left + sc(30, dpi), ir.top, ir.right - ir.left - sc(86, dpi), row_h - 4, lbl, th.text, false);
+            SelectObject(hdc, fonts.ui_small as *mut c_void);
+            text_at(hdc, ir.right - sc(54, dpi), ir.top, sc(48, dpi), row_h - 4, state_lbl, *sclr, true);
+            SelectObject(hdc, fonts.ui as *mut c_void);
+        }
+    }
+}
+
+pub unsafe fn paint_command_palette(s: &State, hdc: HDC, w: i32, h: i32, dpi: i32) {
+    let th = s.theme;
+    let fonts = s.fonts_ref();
+    let items = palette_items(s);
+    let dy = ((1.0 - s.anim.palette_t) * sc(-12, dpi) as f32).round() as i32;
+    let (px, py0, px1, py1) = palette_rect(w, h, dpi, items.len());
+    let py = py0 + dy;
+    let pw = px1 - px;
+    let pr = RECT { left: px, top: py, right: px1, bottom: py1 + dy };
+
+    unsafe {
+        // Double ambient shadow for frosted floating depth without costly full-screen pixel blend
+        let outer = RECT { left: pr.left - 2, top: pr.top - 2, right: pr.right + 2, bottom: pr.bottom + 4 };
+        super::gfx::drop_shadow_aa(hdc, &outer, 16.0);
+        fill_round_shadow(hdc, &pr, th.popup_bg, blend(th.border, th.accent, 0.35), 16);
+
+        // Input row
+        draw_icon(hdc, Icon::Command, px + sc(24, dpi), py + sc(26, dpi), super::golden(sc(28, dpi)), th.accent);
+        SelectObject(hdc, fonts.h3 as *mut c_void);
+        let q = s.palette_query.as_str();
+        let shown = if q.is_empty() {
+            "Type a command, page, or bookmark…"
+        } else {
+            q
+        };
+        text_at(
+            hdc,
+            px + sc(44, dpi),
+            py + sc(10, dpi),
+            pw - sc(112, dpi),
+            sc(32, dpi),
+            shown,
+            if q.is_empty() { th.dim } else { th.text },
+            false,
+        );
+        if s.blink_on {
+            let qw = if q.is_empty() { 0 } else { text_width(hdc, q).min(pw - sc(116, dpi)) };
+            fill_rect(
+                hdc,
+                &RECT {
+                    left: px + sc(44, dpi) + qw + 1,
+                    top: py + sc(15, dpi),
+                    right: px + sc(46, dpi) + qw + 1,
+                    bottom: py + sc(37, dpi),
+                },
+                th.accent,
+            );
+        }
+        // ESC keycap pill
+        let esc_r = RECT { left: px1 - sc(54, dpi), top: py + sc(15, dpi), right: px1 - sc(16, dpi), bottom: py + sc(37, dpi) };
+        fill_round_border(hdc, &esc_r, th.surface_hi, th.border, 1, 6);
+        SelectObject(hdc, fonts.ui_small as *mut c_void);
+        text_at(hdc, esc_r.left, esc_r.top, esc_r.right - esc_r.left, esc_r.bottom - esc_r.top, "ESC", th.dim, true);
+        hline(hdc, px + 14, py + sc(48, dpi), px1 - 14, th.border);
+
+        let row_h = sc(34, dpi);
+        let list_y = py + sc(52, dpi);
+        if items.is_empty() {
+            SelectObject(hdc, fonts.ui as *mut c_void);
+            text_at(hdc, px + 16, list_y, pw - 32, row_h, "No matching commands or bookmarks", th.dim, true);
+            return;
+        }
+        for (i, item) in items.iter().enumerate() {
+            let iy = list_y + i as i32 * row_h;
+            let ir = RECT { left: px + 10, top: iy + 2, right: px1 - 10, bottom: iy + row_h - 2 };
+            let sel = s.palette_sel == i || s.hover == HoverTarget::PaletteItem(i);
+            if sel {
+                fill_round_border(
+                    hdc,
+                    &ir,
+                    blend(th.popup_bg, th.accent, 0.20),
+                    blend(th.border, th.accent, 0.45),
+                    1,
+                    8,
+                );
+            }
+            let cy = (ir.top + ir.bottom) / 2;
+            draw_icon(hdc, item.icon, ir.left + sc(16, dpi), cy, super::golden(sc(26, dpi)), if sel { th.accent } else { th.icon });
+            SelectObject(hdc, if sel { fonts.ui_bold } else { fonts.ui } as *mut c_void);
+            let hint_reserve = if item.hint.is_empty() { sc(46, dpi) } else { sc(142, dpi) };
+            text_at(hdc, ir.left + sc(36, dpi), ir.top, ir.right - ir.left - hint_reserve, ir.bottom - ir.top, &item.label, th.text, false);
+            if !item.hint.is_empty() {
+                SelectObject(hdc, fonts.ui_small as *mut c_void);
+                let hw = (text_width(hdc, item.hint) + sc(14, dpi)).min(sc(104, dpi));
+                let hr = RECT { left: ir.right - hw - sc(6, dpi), top: ir.top + sc(4, dpi), right: ir.right - sc(6, dpi), bottom: ir.bottom - sc(4, dpi) };
+                fill_round(hdc, &hr, th.surface_hi, 5);
+                text_at(hdc, hr.left, hr.top, hw, hr.bottom - hr.top, item.hint, if sel { th.accent } else { th.dim }, true);
+            }
+        }
+    }
+}
+
+pub unsafe fn paint_toast(s: &State, hdc: HDC, w: i32, h: i32, dpi: i32) {
+    if s.toast_msg.is_empty() {
+        return;
+    }
+    let Some(until) = s.toast_until else {
+        return;
+    };
+    let now = Instant::now();
+    if now >= until {
+        return;
+    }
+    let remain = until.duration_since(now).as_secs_f32();
+    let fade_out = if remain < 0.25 { remain / 0.25 } else { 1.0 };
+    let t_in = ease_out_cubic(s.anim.toast_t);
+    let offset = ((1.0 - t_in * fade_out) * sc(16, dpi) as f32).round() as i32;
+
+    let th = s.theme;
+    let fonts = s.fonts_ref();
+    unsafe {
+        SelectObject(hdc, fonts.ui_bold as *mut c_void);
+        let tw = (text_width(hdc, &s.toast_msg) + sc(52, dpi))
+            .clamp(sc(140, dpi), (w - sc(48, dpi)).max(sc(140, dpi)));
+        let th_h = sc(34, dpi);
+        let tx = (w - tw) / 2;
+        let ty = h - sc(48, dpi) + offset;
+        let tr = RECT { left: tx, top: ty, right: tx + tw, bottom: ty + th_h };
+        let accent = if s.toast_is_err { th.danger } else { th.green };
+        fill_round_shadow(hdc, &tr, th.popup_bg, blend(th.border, accent, 0.55), 17);
+        draw_icon(
+            hdc,
+            if s.toast_is_err { Icon::ShieldAlert } else { Icon::Check },
+            tx + sc(20, dpi),
+            ty + th_h / 2,
+            super::golden(sc(26, dpi)),
+            accent,
+        );
+        text_at(hdc, tx + sc(34, dpi), ty, tw - sc(46, dpi), th_h, &s.toast_msg, th.text, false);
     }
 }

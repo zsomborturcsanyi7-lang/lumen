@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::json::app_dir;
+use crate::json::{app_dir, write_atomic};
 use crate::net::url_encode;
 
 pub const SUPPORT_EMAIL: &str = "saiter@zefirastudio.com";
@@ -151,23 +151,46 @@ fn next_challenge_pair() -> (u32, u32) {
 
 pub fn payload_hash(title: &str, desc: &str) -> u64 {
     let mut h: u64 = 14695981039346656037;
-    for b in title.trim().to_ascii_lowercase().as_bytes() {
-        h ^= *b as u64;
+    for b in title.trim().bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
         h = h.wrapping_mul(1099511628211);
     }
     h ^= 0xff;
-    for b in desc.trim().to_ascii_lowercase().as_bytes() {
-        h ^= *b as u64;
+    for b in desc.trim().bytes() {
+        h ^= b.to_ascii_lowercase() as u64;
         h = h.wrapping_mul(1099511628211);
     }
     h
 }
 
+fn count_ci(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            count += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    count_ci(hay, needle) > 0
+}
+
 fn count_links(s: &str) -> usize {
-    let low = s.to_ascii_lowercase();
-    low.matches("http://").count()
-        + low.matches("https://").count()
-        + low.matches("www.").count()
+    let b = s.as_bytes();
+    count_ci(b, b"http://") + count_ci(b, b"https://") + count_ci(b, b"www.")
 }
 
 fn max_char_run(s: &str) -> usize {
@@ -224,11 +247,16 @@ pub fn validate_ticket(inp: &TicketInput<'_>) -> Result<u64, RejectReason> {
     if !mail.is_empty() {
         if mail.contains('\r')
             || mail.contains('\n')
+            || mail.len() > 254
             || !mail.contains('@')
             || !mail.split('@').nth(1).is_some_and(|dom| dom.contains('.'))
         {
             return Err(RejectReason::InvalidEmail);
         }
+    }
+
+    if inp.title.contains('\r') || inp.title.contains('\n') {
+        return Err(RejectReason::SpamPattern);
     }
 
     let title_chars = inp.title.chars().filter(|c| !c.is_whitespace()).count();
@@ -247,8 +275,12 @@ pub fn validate_ticket(inp: &TicketInput<'_>) -> Result<u64, RejectReason> {
         return Err(RejectReason::SpamPattern);
     }
 
-    let combined = format!("{} {}", inp.title, inp.description).to_ascii_lowercase();
-    if SPAM_PHRASES.iter().any(|p| combined.contains(p)) {
+    let tb = inp.title.as_bytes();
+    let db = inp.description.as_bytes();
+    if SPAM_PHRASES
+        .iter()
+        .any(|p| contains_ci(tb, p.as_bytes()) || contains_ci(db, p.as_bytes()))
+    {
         return Err(RejectReason::SpamKeyword);
     }
 
@@ -299,7 +331,7 @@ pub fn save_ticket_locally(report_body: &str) -> Result<String, String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let path = dir.join(format!("ticket_{ts}.txt"));
-    std::fs::write(&path, report_body).map_err(|e| e.to_string())?;
+    write_atomic(&path, report_body.as_bytes())?;
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -371,5 +403,9 @@ mod tests {
 
         let dup = valid_base(&hashes);
         assert_eq!(validate_ticket(&dup), Err(RejectReason::Duplicate));
+
+        let mut crlf_title = valid_base(&hashes);
+        crlf_title.title = "Bad\r\nHeader";
+        assert_eq!(validate_ticket(&crlf_title), Err(RejectReason::SpamPattern));
     }
 }

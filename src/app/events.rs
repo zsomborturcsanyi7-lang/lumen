@@ -18,26 +18,30 @@ use crate::html::ControlKind;
 use crate::theme::to_argb;
 use crate::ui::hit::{
     ContextMenu, ContextTarget, HoverTarget, ext_popup_visible_count, field_rect, hit_test,
-    tab_width, visible_bookmarks_count,
+    palette_items, tab_span, visible_bookmarks_count,
 };
 use crate::ui::popups::{MENU_ITEMS, PROFILE_ITEMS};
 use crate::ui::{
-    EngineMode, PAD, SCROLLBAR_W, SPEED_DIAL, TIMER_ID, VERTICALS, bar_h, host_of, paint_buffered,
-    sc, search_left_x, tab_h, vertical_w,
+    EngineMode, PAD, PAGE_TOP_PAD, SCROLLBAR_W, SPEED_DIAL, TIMER_ID, VERTICALS, bar_h, host_of,
+    paint_buffered, paint_rect_buffered, sc, search_left_x, tab_h_for, vertical_w,
 };
 use crate::webview::WvEvent;
 use crate::{clipboard, extstore, image, memopt, net, store};
 
 use super::nav::{
-    apply_page_response, build_omnibox, close_tab, count_find, execute_menu_item, go_history,
-    handle_action, handle_onboard_click, handle_shortcut, handle_ticket_click, jump_to_find,
-    navigate, navigate_full, new_tab, new_tab_with_url, open_devtools_for_active,
-    refresh_internal_if_needed, reopen_closed_tab, selected_text, spawn_store_install,
-    spawn_store_url, submit_form, sync_tab_pill_anim, toggle_active_engine,
+    apply_page_response, build_omnibox, clamp_char_boundary, close_tab, count_find,
+    execute_menu_item, go_history, handle_action, handle_onboard_click, handle_shortcut,
+    handle_ticket_click, jump_to_find, navigate, navigate_full, new_tab, new_tab_with_url,
+    open_devtools_for_active, push_toast, refresh_internal_if_needed, reload_tab,
+    reopen_closed_tab, selected_text, spawn_store_install, spawn_store_url, submit_form,
+    sync_tab_pill_anim, toggle_active_engine,
 };
 use super::state::{ExtJobResult, State};
 
 fn ensure_high_fps(hwnd: HWND, s: &mut State) {
+    if s.is_minimized {
+        return;
+    }
     if !s.anim.high_fps {
         s.anim.high_fps = true;
         s.anim.last_frame = Instant::now();
@@ -47,6 +51,9 @@ fn ensure_high_fps(hwnd: HWND, s: &mut State) {
 }
 
 fn step_animations(hwnd: HWND, s: &mut State) -> bool {
+    if s.is_minimized {
+        return false;
+    }
     let row_y = hovered_popup_row_y(s);
     let (anim_ui, dt) = s.anim.tick(
         s.tabs[s.active].loading,
@@ -54,6 +61,7 @@ fn step_animations(hwnd: HWND, s: &mut State) -> bool {
         s.url_focus,
         row_y,
     );
+    let anim_ov = s.anim.tick_overlays(s.palette_open, s.shield_popup_open, s.toast_active(), dt);
     let anim_scroll = if s.tabs[s.active].engine == EngineMode::Lite {
         let t = &mut s.tabs[s.active];
         crate::ui::anim::AnimState::step_scroll(
@@ -65,20 +73,28 @@ fn step_animations(hwnd: HWND, s: &mut State) -> bool {
     } else {
         false
     };
-    let still = anim_ui || anim_scroll || s.tabs[s.active].loading;
+    let still = anim_ui
+        || anim_ov
+        || anim_scroll
+        || s.anim.is_busy(
+            s.tabs[s.active].loading,
+            s.any_floating_popup(),
+            s.url_focus,
+            s.toast_active(),
+        );
     if still && !s.anim.high_fps {
         ensure_high_fps(hwnd, s);
     } else if !still && s.anim.high_fps {
         s.anim.high_fps = false;
         crate::ui::anim::set_timer_res_1ms(false);
-        unsafe { SetTimer(hwnd, TIMER_ID, 250, None) };
+        unsafe { SetTimer(hwnd, TIMER_ID, 500, None) };
     }
-    anim_ui || anim_scroll
+    anim_ui || anim_ov || anim_scroll
 }
 
 fn hovered_popup_row_y(s: &State) -> Option<f32> {
     let dpi = s.dpi;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
     match s.hover {
         HoverTarget::MenuItem(i) if s.menu_open => {
@@ -159,11 +175,23 @@ pub unsafe extern "system" fn wnd_proc(
             let cs = unsafe { &*(lparam as *const CREATESTRUCTW) };
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-                crate::ui::anim::set_timer_res_1ms(true);
-                SetTimer(hwnd, TIMER_ID, 15, None);
+                SetTimer(hwnd, TIMER_ID, 500, None);
             }
-            if std::env::var("LUMEN_QUIET").is_ok() {
-                unsafe { ShowWindow(hwnd, 6) };
+            if std::env::var("LUMEN_OFFSCREEN").is_ok() {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        -32000,
+                        -32000,
+                        0,
+                        0,
+                        0x0001 | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    ShowWindow(hwnd, 4);
+                }
+            } else if std::env::var("LUMEN_QUIET").is_ok() {
+                unsafe { ShowWindow(hwnd, 7) };
             }
             0
         }
@@ -171,12 +199,18 @@ pub unsafe extern "system" fn wnd_proc(
             crate::ui::anim::set_timer_res_1ms(false);
             let p = unsafe { state_ptr(hwnd) };
             if !p.is_null() {
-                unsafe { (*p).wv.close_ext_ui() };
+                let s = unsafe { &mut *p };
+                s.backbuffer = None;
+                s.wv.close_ext_ui();
             }
             unsafe { PostQuitMessage(0) };
             0
         }
         WM_CLOSE => {
+            let p = unsafe { state_ptr(hwnd) };
+            if !p.is_null() {
+                unsafe { (*p).save_session_if_enabled() };
+            }
             unsafe { DestroyWindow(hwnd) };
             0
         }
@@ -186,7 +220,20 @@ pub unsafe extern "system" fn wnd_proc(
                 let s = unsafe { &mut *p };
                 let ww = (lparam as i32) & 0xffff;
                 let hh = ((lparam >> 16) as i32) & 0xffff;
-                if ww >= 320 && hh >= 240 && unsafe { IsIconic(hwnd) } == 0 {
+                if wparam == 1 || ww == 0 || hh == 0 || unsafe { IsIconic(hwnd) } != 0 {
+                    s.is_minimized = true;
+                    s.backbuffer = None;
+                    if s.anim.high_fps {
+                        s.anim.high_fps = false;
+                        crate::ui::anim::set_timer_res_1ms(false);
+                    }
+                    unsafe { SetTimer(hwnd, TIMER_ID, 1000, None) };
+                } else if ww >= 320 && hh >= 240 {
+                    let was_min = s.is_minimized;
+                    s.is_minimized = false;
+                    if was_min && !s.anim.high_fps {
+                        unsafe { SetTimer(hwnd, TIMER_ID, 500, None) };
+                    }
                     s.size = (ww, hh);
                     let b = s.wv_bounds();
                     s.wv.set_bounds(b);
@@ -331,7 +378,17 @@ pub unsafe extern "system" fn wnd_proc(
             unsafe {
                 let mut ps: windows_sys::Win32::Graphics::Gdi::PAINTSTRUCT = std::mem::zeroed();
                 let hdc = windows_sys::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                paint_buffered(s, hdc);
+                let partial = ps.rcPaint.right > ps.rcPaint.left
+                    && ps.rcPaint.bottom > ps.rcPaint.top
+                    && (ps.rcPaint.left > 0
+                        || ps.rcPaint.top > 0
+                        || ps.rcPaint.right < s.size.0
+                        || ps.rcPaint.bottom < s.size.1);
+                if partial && s.backbuffer.is_some() {
+                    paint_rect_buffered(s, hdc, ps.rcPaint);
+                } else {
+                    paint_buffered(s, hdc);
+                }
                 windows_sys::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             }
             0
@@ -380,12 +437,15 @@ fn on_nchittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         if top { return 12; }
         if bot { return 15; }
     }
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     if ry >= 0 && ry < th_px {
-        let bx0 = sc(44, dpi);
-        let tw = tab_width(s.tabs.len(), s.size.0, dpi);
-        let tabs_end = bx0 + s.tabs.len() as i32 * tw + th_px;
-        if rx >= sc(42, dpi) && rx >= tabs_end && rx < s.size.0 - sc(138, dpi) {
+        let last_end = if !s.tabs.is_empty() {
+            let (lx, lw) = tab_span(&s.tabs, s.tabs.len() - 1, s.size.0, dpi);
+            lx + lw + th_px
+        } else {
+            sc(44, dpi) + th_px
+        };
+        if rx >= sc(42, dpi) && rx >= last_end && rx < s.size.0 - sc(138, dpi) {
             return 2;
         }
     }
@@ -401,12 +461,15 @@ fn on_setcursor(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT
             | HoverTarget::Button(_)
             | HoverTarget::Tab(_)
             | HoverTarget::TabClose(_)
+            | HoverTarget::TabMute(_)
             | HoverTarget::NewTab
             | HoverTarget::Bookmark(_)
             | HoverTarget::BookmarkOverflowItem(_)
             | HoverTarget::MenuItem(_)
             | HoverTarget::ProfileItem(_)
             | HoverTarget::ExtItem(_)
+            | HoverTarget::ShieldItem(_)
+            | HoverTarget::PaletteItem(_)
             | HoverTarget::ContextItem(_)
             | HoverTarget::OmniItem(_)
             | HoverTarget::SpeedDial(_)
@@ -455,7 +518,7 @@ fn on_mouse_move(s: &mut State, hwnd: HWND, lparam: LPARAM) {
     if s.selecting && y >= s.top_h() {
         let top = s.top_h();
         let t = &mut s.tabs[s.active];
-        let py = y - top - 26 + t.scroll;
+        let py = y - top - PAGE_TOP_PAD + t.scroll;
         if let Some((idx, _)) = t
             .lines
             .iter()
@@ -502,21 +565,32 @@ fn on_rbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) {
     s.close_overlays();
 
     let dpi = s.dpi;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
     let hit = hit_test(s, x, y);
 
     let (target, items): (ContextTarget, Vec<(String, &'static str)>) = match hit {
-        HoverTarget::Tab(ti) | HoverTarget::TabClose(ti) if ti < s.tabs.len() => {
+        HoverTarget::Tab(ti) | HoverTarget::TabClose(ti) | HoverTarget::TabMute(ti)
+            if ti < s.tabs.len() =>
+        {
             let tid = s.tabs[ti].id;
             let ka = s.tabs[ti].keep_awake || s.wv.is_keep_awake(tid);
-            let muted = s.wv.is_muted(tid);
+            let muted = s.tabs[ti].muted || s.wv.is_muted(tid);
+            let pinned = s.tabs[ti].pinned;
             (
                 ContextTarget::Tab(ti),
                 vec![
                     ("New Tab to the Right".into(), "tab_new_next"),
                     ("Duplicate Tab".into(), "tab_dup"),
                     ("Reload Tab".into(), "tab_reload"),
+                    (
+                        if pinned { "Unpin Tab".into() } else { "Pin Tab".into() },
+                        "tab_pin",
+                    ),
+                    (
+                        if muted { "Unmute Tab".into() } else { "Mute Tab".into() },
+                        "tab_mute",
+                    ),
                     (
                         if ka {
                             "Disable Keep Awake".into()
@@ -525,14 +599,8 @@ fn on_rbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) {
                         },
                         "tab_keep_awake",
                     ),
-                    (
-                        if muted {
-                            "Unmute Tab".into()
-                        } else {
-                            "Mute Tab".into()
-                        },
-                        "tab_mute",
-                    ),
+                    ("Add to Reading List".into(), "tab_reading"),
+                    ("Close Tabs to Right".into(), "tab_close_right"),
                     ("Close Other Tabs".into(), "tab_close_others"),
                     ("Reopen Closed Tab".into(), "reopen_tab"),
                     ("Close Tab".into(), "tab_close"),
@@ -602,11 +670,11 @@ fn on_rbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) {
     s.last_ctx_kind = target.kind_str();
     s.last_ctx_items = items.len();
     let cm_w = sc(244, dpi);
-    let row_h = sc(28, dpi);
+    let row_h = sc(32, dpi);
     let mx = x.min(s.size.0 - cm_w - 6).max(4);
     let min_y = if y < th_px { th_px } else { 4 };
     let my = y
-        .min(s.size.1 - (items.len() as i32 * row_h + 16))
+        .min(s.size.1 - (items.len() as i32 * row_h + 12))
         .max(min_y);
     s.context_menu = Some(ContextMenu {
         x: mx,
@@ -621,14 +689,6 @@ fn on_rbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-fn clamp_char_boundary(s: &str, mut pos: usize) -> usize {
-    pos = pos.min(s.len());
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
 }
 
 fn prev_word_boundary(text: &str, pos: usize) -> usize {
@@ -695,11 +755,39 @@ fn next_word_boundary(text: &str, pos: usize) -> usize {
 
 fn on_char(s: &mut State, hwnd: HWND, wparam: WPARAM) {
     let ch = wparam as u16;
-    if (ch < 32 && ch != 8 && ch != 13) || ch == 0x7F {
+    if (ch < 32 && ch != 8 && ch != 9 && ch != 13) || ch == 0x7F {
+        return;
+    }
+    if (0xD800..=0xDFFF).contains(&ch) {
         return;
     }
     let ctrl_down = (unsafe { GetKeyState(0x11) } as u16 & 0x8000) != 0;
-    if ch == 8 && ctrl_down {
+    if (ch == 8 || ch == 0x20) && ctrl_down {
+        return;
+    }
+    if s.palette_open {
+        if ch == 13 {
+            let entries = palette_items(s);
+            if let Some(ent) = entries.get(s.palette_sel) {
+                let act = ent.action.clone();
+                s.palette_open = false;
+                navigate(s, &act, true);
+            } else {
+                s.palette_open = false;
+                s.sync_webview();
+            }
+        } else if ch == 8 {
+            s.palette_query.pop();
+            s.palette_sel = 0;
+        } else if ch >= 32 {
+            if let Some(c) = char::from_u32(ch as u32) {
+                if s.palette_query.len() < 80 {
+                    s.palette_query.push(c);
+                    s.palette_sel = 0;
+                }
+            }
+        }
+        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
         return;
     }
     if s.find_active {
@@ -801,7 +889,7 @@ fn on_char(s: &mut State, hwnd: HWND, wparam: WPARAM) {
                 s.url_selected_all = false;
             }
             let u = &mut s.tabs[s.active].url;
-            let cp = s.caret_pos.min(u.len());
+            let cp = clamp_char_boundary(u, s.caret_pos);
             if ch == 8 {
                 if cp > 0 {
                     let prev = u[..cp].char_indices().last().map(|(i, _)| i).unwrap_or(0);
@@ -809,11 +897,13 @@ fn on_char(s: &mut State, hwnd: HWND, wparam: WPARAM) {
                     s.caret_pos = prev;
                 }
             } else if ch >= 32 {
-                let c = char::from_u32(ch as u32).unwrap_or('?');
-                u.insert(cp, c);
-                s.caret_pos = cp + c.len_utf8();
+                if let Some(c) = char::from_u32(ch as u32) {
+                    u.insert(cp, c);
+                    s.caret_pos = cp + c.len_utf8();
+                }
             }
             s.omni_sel = None;
+            s.ensure_history_loaded();
             build_omnibox(s);
             s.sync_webview();
         }
@@ -828,7 +918,49 @@ fn on_key_down(s: &mut State, hwnd: HWND, wparam: WPARAM) {
     let alt = (unsafe { GetKeyState(0x12) } as u16 & 0x8000) != 0;
     let shift = (unsafe { GetKeyState(0x10) } as u16 & 0x8000) != 0;
 
-    if s.url_focus && ctrl && !alt {
+    if s.palette_open {
+        if vk == 0x1B || (ctrl && shift && vk == 0x50) || (ctrl && !alt && vk == 0x20) {
+            s.palette_open = false;
+            s.sync_webview();
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            return;
+        }
+        if ctrl && !alt && vk == 0x08 {
+            let prev = prev_word_boundary(&s.palette_query, s.palette_query.len());
+            s.palette_query.truncate(prev);
+            s.palette_sel = 0;
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            return;
+        }
+        if vk == 0x28 || vk == 0x26 {
+            let n = palette_items(s).len();
+            if n > 0 {
+                s.palette_sel = if vk == 0x28 {
+                    (s.palette_sel + 1) % n
+                } else {
+                    (s.palette_sel + n - 1) % n
+                };
+            }
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            return;
+        }
+        if vk == 0x0D {
+            let entries = palette_items(s);
+            if let Some(ent) = entries.get(s.palette_sel) {
+                let act = ent.action.clone();
+                s.palette_open = false;
+                navigate(s, &act, true);
+            } else {
+                s.palette_open = false;
+                s.sync_webview();
+            }
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            return;
+        }
+        return;
+    }
+
+    if s.url_focus && ctrl && !alt && !shift {
         match vk {
             0x08 => {
                 if s.url_selected_all {
@@ -964,10 +1096,12 @@ fn on_key_down(s: &mut State, hwnd: HWND, wparam: WPARAM) {
                 return;
             }
             let u = &mut s.tabs[s.active].url;
-            let cp = s.caret_pos.min(u.len());
+            let cp = clamp_char_boundary(u, s.caret_pos);
             if cp < u.len() {
                 if let Some((_, c)) = u[cp..].char_indices().next() {
                     u.replace_range(cp..cp + c.len_utf8(), "");
+                    s.caret_pos = cp;
+                    s.ensure_history_loaded();
                     build_omnibox(s);
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 }
@@ -975,7 +1109,7 @@ fn on_key_down(s: &mut State, hwnd: HWND, wparam: WPARAM) {
             return;
         }
         let u = &s.tabs[s.active].url;
-        let cp = s.caret_pos.min(u.len());
+        let cp = clamp_char_boundary(u, s.caret_pos);
         let was_sel = s.url_selected_all;
         let next = match vk {
             0x25 => {
@@ -1066,17 +1200,57 @@ fn on_context_click(s: &mut State, hwnd: HWND, cm: ContextMenu, idx: usize) {
         }
         "tab_reload" => {
             if let ContextTarget::Tab(ti) = cm.target {
-                if ti < s.tabs.len() {
-                    if s.tabs[ti].engine == EngineMode::Pro {
-                        let tid = s.tabs[ti].id;
-                        s.wv.reload(tid);
+                reload_tab(s, ti, false);
+            }
+        }
+        "tab_pin" => {
+            if let ContextTarget::Tab(ti) = cm.target {
+                if let Some(t) = s.tabs.get_mut(ti) {
+                    let next = !t.pinned;
+                    t.pinned = next;
+                    let tid = t.id;
+                    let keep = t.keep_awake || next;
+                    s.wv.set_keep_awake(tid, keep);
+                    sync_tab_pill_anim(s);
+                    push_toast(s, if next { "Tab pinned" } else { "Tab unpinned" }, false);
+                }
+            }
+        }
+        "tab_reading" => {
+            if let ContextTarget::Tab(ti) = cm.target {
+                if let Some(t) = s.tabs.get(ti) {
+                    let u = if !t.final_url.is_empty() && t.final_url != "about:blank" {
+                        t.final_url.clone()
                     } else {
-                        let prev = s.active;
-                        s.active = ti;
-                        let u = s.tabs[ti].url.clone();
-                        navigate_full(s, &u, false, false, None, None);
-                        s.active = prev;
+                        t.url.clone()
+                    };
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        let title = if t.title.trim().is_empty() {
+                            host_of(&u)
+                        } else {
+                            t.title.clone()
+                        };
+                        store::add_reading_item(&title, &u);
+                        push_toast(s, "Saved to Reading List", false);
+                        refresh_internal_if_needed(s);
+                    } else {
+                        push_toast(s, "Only web pages can be added to Reading List", true);
                     }
+                }
+            }
+        }
+        "tab_close_right" => {
+            if let ContextTarget::Tab(ti) = cm.target {
+                let to_close: Vec<usize> = ((ti + 1)..s.tabs.len())
+                    .filter(|&i| !s.tabs[i].pinned)
+                    .rev()
+                    .collect();
+                let cnt = to_close.len();
+                for i in to_close {
+                    close_tab(s, i);
+                }
+                if cnt > 0 {
+                    push_toast(s, format!("Closed {cnt} tab(s) to the right"), false);
                 }
             }
         }
@@ -1086,7 +1260,7 @@ fn on_context_click(s: &mut State, hwnd: HWND, cm: ContextMenu, idx: usize) {
                     let next = !t.keep_awake;
                     t.keep_awake = next;
                     let tid = t.id;
-                    s.wv.set_keep_awake(tid, next);
+                    s.wv.set_keep_awake(tid, next || t.pinned);
                     t.status = if next {
                         "Tab kept awake".into()
                     } else {
@@ -1099,9 +1273,14 @@ fn on_context_click(s: &mut State, hwnd: HWND, cm: ContextMenu, idx: usize) {
             if let ContextTarget::Tab(ti) = cm.target {
                 if let Some(t) = s.tabs.get_mut(ti) {
                     let tid = t.id;
-                    if let Some(m) = s.wv.toggle_mute(tid) {
-                        t.status = if m { "Tab muted".into() } else { "Audio unmuted".into() };
-                    }
+                    let muted = if t.engine == EngineMode::Pro {
+                        s.wv.toggle_mute(tid).unwrap_or(!t.muted)
+                    } else {
+                        !t.muted
+                    };
+                    t.muted = muted;
+                    t.status = if muted { "Tab muted".into() } else { "Audio unmuted".into() };
+                    push_toast(s, if muted { "Tab muted" } else { "Tab unmuted" }, false);
                 }
             }
         }
@@ -1113,7 +1292,7 @@ fn on_context_click(s: &mut State, hwnd: HWND, cm: ContextMenu, idx: usize) {
                         .tabs
                         .iter()
                         .enumerate()
-                        .filter(|(_, t)| t.id != keep_id)
+                        .filter(|(_, t)| t.id != keep_id && !t.pinned)
                         .map(|(i, _)| i)
                         .rev()
                         .collect();
@@ -1269,19 +1448,66 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
     s.last_click = (x, y);
     let w = s.size.0;
     let dpi = s.dpi;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
     let top = s.top_h();
     let mut clicked = false;
 
-    if let Some(cm) = s.context_menu.take() {
-        let cm_w = sc(244, dpi);
-        let row_h = sc(32, dpi);
-        let mh = cm.items.len() as i32 * row_h + 12;
-        if x >= cm.x && x < cm.x + cm_w && y >= cm.y && y < cm.y + mh {
-            let idx = ((y - cm.y - 6) / row_h).max(0) as usize;
-            on_context_click(s, hwnd, cm, idx);
-            clicked = true;
+    if s.palette_open {
+        let hit = hit_test(s, x, y);
+        if let HoverTarget::PaletteItem(i) = hit {
+            let entries = palette_items(s);
+            if let Some(ent) = entries.get(i) {
+                let act = ent.action.clone();
+                s.palette_open = false;
+                navigate(s, &act, true);
+            } else {
+                s.palette_open = false;
+            }
+        } else {
+            s.palette_open = false;
+        }
+        clicked = true;
+    }
+
+    if !clicked && s.shield_popup_open {
+        let hit = hit_test(s, x, y);
+        match hit {
+            HoverTarget::ShieldItem(0) => {
+                s.shield_popup_open = false;
+                handle_action(s, "action:toggle_site_shield");
+            }
+            HoverTarget::ShieldItem(1) => {
+                handle_action(s, "action:toggle_strip_tracking");
+            }
+            HoverTarget::ShieldItem(2) => {
+                handle_action(s, "action:toggle_homograph_guard");
+            }
+            HoverTarget::ShieldItem(3) => {
+                s.shield_popup_open = false;
+                navigate(s, "lumen://security", true);
+            }
+            HoverTarget::ShieldItem(4) => {
+                s.shield_popup_open = false;
+                handle_action(s, "action:clear_cookies");
+            }
+            _ => {
+                s.shield_popup_open = false;
+            }
+        }
+        clicked = true;
+    }
+
+    if !clicked {
+        if let Some(cm) = s.context_menu.take() {
+            let cm_w = sc(244, dpi);
+            let row_h = sc(32, dpi);
+            let mh = cm.items.len() as i32 * row_h + 12;
+            if x >= cm.x && x < cm.x + cm_w && y >= cm.y && y < cm.y + mh {
+                let idx = ((y - cm.y - 6) / row_h).max(0) as usize;
+                on_context_click(s, hwnd, cm, idx);
+                clicked = true;
+            }
         }
     }
 
@@ -1417,13 +1643,25 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
             unsafe { ShowWindow(hwnd, 6) };
             clicked = true;
         } else {
-            let bx0 = sc(44, dpi);
-            let tw = tab_width(s.tabs.len(), w, dpi);
             for i in 0..s.tabs.len() {
-                let tx = bx0 + i as i32 * tw;
+                let (tx, tw) = tab_span(&s.tabs, i, w, dpi);
                 if x >= tx && x < tx + tw {
-                    if x >= tx + tw - sc(26, dpi) {
+                    let is_pinned = s.tabs[i].pinned;
+                    let show_mute = !is_pinned && (s.tabs[i].playing_audio || s.tabs[i].muted);
+                    if !is_pinned && x >= tx + tw - sc(26, dpi) {
                         close_tab(s, i);
+                    } else if show_mute
+                        && x >= tx + tw - sc(48, dpi)
+                        && x < tx + tw - sc(26, dpi)
+                    {
+                        let tid = s.tabs[i].id;
+                        let muted = if s.tabs[i].engine == EngineMode::Pro {
+                            s.wv.toggle_mute(tid).unwrap_or(!s.tabs[i].muted)
+                        } else {
+                            !s.tabs[i].muted
+                        };
+                        s.tabs[i].muted = muted;
+                        push_toast(s, if muted { "Tab muted" } else { "Tab unmuted" }, false);
                     } else {
                         s.active = i;
                         if s.tabs[i].is_new_tab() && s.tabs[i].url.is_empty() {
@@ -1435,6 +1673,9 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
                             s.focus_host_window();
                         } else {
                             s.url_focus = false;
+                            if s.tabs[i].engine == EngineMode::Lite {
+                                s.focus_host_window();
+                            }
                         }
                         s.focused_form = None;
                         sync_tab_pill_anim(s);
@@ -1443,8 +1684,9 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
                     break;
                 }
             }
-            if !clicked {
-                let nx = bx0 + s.tabs.len() as i32 * tw;
+            if !clicked && !s.tabs.is_empty() {
+                let (lx, lw) = tab_span(&s.tabs, s.tabs.len() - 1, w, dpi);
+                let nx = lx + lw;
                 if x >= nx && x < nx + th_px {
                     new_tab(s);
                     clicked = true;
@@ -1478,6 +1720,10 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
         }
 
         let (field_x, field_w) = field_rect(w, dpi);
+        if !clicked && hit_test(s, x, y) == HoverTarget::Button(23) {
+            handle_action(s, "action:open_shield");
+            clicked = true;
+        }
         if !clicked && x >= field_x + field_w - sc(32, dpi) && x < field_x + field_w - sc(4, dpi)
         {
             let url = s.tabs[s.active].url.clone();
@@ -1522,6 +1768,7 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
             s.focused_form = None;
             s.caret_pos = s.tabs[s.active].url.len();
             s.blink_on = true;
+            s.ensure_history_loaded();
             build_omnibox(s);
             s.focus_host_window();
             clicked = true;
@@ -1738,7 +1985,7 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
         if !clicked {
             s.url_focus = false;
             let t = &s.tabs[s.active];
-            let py = y - top - 26 + t.scroll;
+            let py = y - top - PAGE_TOP_PAD + t.scroll;
             let mut form_hit = None;
             for fb in &t.form_boxes {
                 if x >= fb.x && x < fb.x + fb.w && py >= fb.y && py < fb.y + fb.h {
@@ -1783,7 +2030,9 @@ fn on_lbutton_down(s: &mut State, hwnd: HWND, lparam: LPARAM) -> LRESULT {
         }
     }
 
-    ensure_high_fps(hwnd, s);
+    if s.any_floating_popup() || s.toast_active() {
+        ensure_high_fps(hwnd, s);
+    }
     s.sync_webview();
     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
     0
@@ -1855,6 +2104,26 @@ fn drain_async_channels(s: &mut State, hwnd: HWND) -> bool {
         }
     }
 
+    while let Ok(list) = s.history_rx.try_recv() {
+        if !s.history_loaded {
+            s.history_cache = list;
+            s.history_loaded = true;
+            if s.url_focus {
+                build_omnibox(s);
+                need_repaint = true;
+            }
+        }
+    }
+
+    while let Ok(()) = s.warmup_done_rx.try_recv() {
+        if s.tabs.iter().all(|t| t.engine == EngineMode::Lite) && !s.wv.is_booted() {
+            let (_, ws, priv_u) = memopt::trim_startup_working_set();
+            s.ram_ws_mb = ws;
+            s.ram_priv_mb = priv_u;
+            need_repaint = true;
+        }
+    }
+
     while let Ok(ej) = s.ext_rx.try_recv() {
         match ej {
             ExtJobResult::Installed { name, dir } => {
@@ -1892,21 +2161,28 @@ fn drain_async_channels(s: &mut State, hwnd: HWND) -> bool {
 fn on_timer(s: &mut State, hwnd: HWND) {
     let mut need_repaint = drain_async_channels(s, hwnd);
 
-    if let (Some(u), Some(since)) = (&s.hover_url, s.hover_since) {
-        if since.elapsed() >= Duration::from_millis(80)
-            && (u.starts_with("http://") || u.starts_with("https://"))
-        {
-            if !crate::adblock::needs_pro_engine(u, s.settings.engine_policy) {
-                if !s.prefetched.contains(u) {
-                    let clone = u.clone();
-                    s.prefetched.insert(clone.clone());
-                    if s.prefetched.len() > 64 {
-                        s.prefetched.clear();
-                    }
-                    net::prefetch(clone);
+    if s.toast_until.is_some() && !s.toast_active() {
+        s.toast_until = None;
+        s.toast_msg.clear();
+        need_repaint = true;
+    }
+
+    if !s.is_minimized {
+        if let (Some(u), Some(since)) = (&s.hover_url, s.hover_since) {
+            if since.elapsed() >= Duration::from_millis(80)
+                && (u.starts_with("http://") || u.starts_with("https://"))
+                && !s.prefetched.contains(u)
+            {
+                let clone = u.clone();
+                s.prefetched.insert(clone.clone());
+                if s.prefetched.len() > 64 {
+                    s.prefetched.clear();
                 }
-            } else {
-                net::preconnect(u);
+                if !crate::adblock::needs_pro_engine(u, s.settings.engine_policy) {
+                    net::prefetch(clone);
+                } else {
+                    net::preconnect(&clone);
+                }
             }
         }
     }
@@ -1918,7 +2194,9 @@ fn on_timer(s: &mut State, hwnd: HWND) {
             s.wv.suspend_background_tabs(false);
             for did in s.wv.discard_idle_tabs() {
                 if let Some(idx) = s.tab_idx_by_id(did) {
-                    s.tabs[idx].discarded = true;
+                    if !s.tabs[idx].pinned {
+                        s.tabs[idx].discarded = true;
+                    }
                 }
             }
         }
@@ -1930,7 +2208,9 @@ fn on_timer(s: &mut State, hwnd: HWND) {
                 s.wv.suspend_background_tabs(true);
                 for did in s.wv.discard_idle_tabs() {
                     if let Some(idx) = s.tab_idx_by_id(did) {
-                        s.tabs[idx].discarded = true;
+                        if !s.tabs[idx].pinned {
+                            s.tabs[idx].discarded = true;
+                        }
                     }
                 }
             }
@@ -1952,10 +2232,6 @@ fn on_timer(s: &mut State, hwnd: HWND) {
                 let (_, eco) = s.wv.apply_realtime_compression(in_relief);
                 s.eco_procs = eco;
                 s.rt_trims += 1;
-                let (ws2, priv2, procs2) = memopt::tree_memory_mb();
-                s.ram_ws_mb = ws2;
-                s.ram_priv_mb = priv2;
-                s.ram_procs = procs2;
             }
             if (s.ram_ws_mb.round() as i64) != old_ws {
                 need_repaint = true;
@@ -1964,23 +2240,47 @@ fn on_timer(s: &mut State, hwnd: HWND) {
     }
 
     s.wv.poll_staged_extensions();
-    if step_animations(hwnd, s) {
+    if !s.is_minimized && step_animations(hwnd, s) {
         need_repaint = true;
     }
 
     s.ticks += 1;
-    let want_on = s.started.elapsed().as_millis() / 500 % 2 == 0;
-    let ticket_focused = s.tabs[s.active].url == "lumen://ticket";
-    if (s.url_focus || s.find_active || s.focused_form.is_some() || ticket_focused)
-        && want_on != s.blink_on
-    {
-        s.blink_on = want_on;
-        s.blinks += 1;
-        need_repaint = true;
-    }
+    let mut caret_only_dirty = false;
+    if !s.is_minimized {
+        let want_on = s.started.elapsed().as_millis() / 500 % 2 == 0;
+        let ticket_focused = s.tabs[s.active].url == "lumen://ticket";
+        if (s.url_focus || s.find_active || s.focused_form.is_some() || ticket_focused)
+            && want_on != s.blink_on
+        {
+            s.blink_on = want_on;
+            s.blinks += 1;
+            if !need_repaint
+                && s.url_focus
+                && !s.find_active
+                && s.focused_form.is_none()
+                && !ticket_focused
+                && !s.palette_open
+            {
+                caret_only_dirty = true;
+            } else {
+                need_repaint = true;
+            }
+        }
 
-    if need_repaint {
-        unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        if need_repaint {
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+        } else if caret_only_dirty {
+            let (fx, fw) = field_rect(s.size.0, s.dpi);
+            let th = tab_h_for(s.dpi, s.settings.compact_tabs);
+            let bh = bar_h(s.dpi);
+            let rc = RECT {
+                left: fx,
+                top: th + 2,
+                right: fx + fw,
+                bottom: th + bh - 2,
+            };
+            unsafe { InvalidateRect(hwnd, &rc, 0) };
+        }
     }
 
     if let Some(secs) = s.auto_exit {
@@ -2020,7 +2320,8 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                 if idx == s.active && !s.url_focus {
                     s.caret_pos = url.len();
                 }
-                store::add_history(&url);
+                s.record_history(&url);
+                s.sync_tab_security(idx);
                 if (url.contains("myaccount.google.com") || url.contains("mail.google.com/mail"))
                     && s.settings.google_account.is_empty()
                 {

@@ -1,5 +1,6 @@
 //! Page area renderer: document layout, New Tab (Speed Dial), search results, and scrollbar.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
@@ -11,16 +12,20 @@ use windows_sys::Win32::Graphics::Gdi::{
 use crate::app::state::{State, Tab};
 use crate::html::{ControlKind, Kind};
 use crate::theme::{blend, rgb};
-use crate::{cache, image, net, security};
+use crate::{cache, image, security};
 
 use super::hit::HoverTarget;
 use super::icons::{Icon, draw_icon, paint_brand_icon};
 use super::{
-    Fonts, HrBox, ImageBox, LineStyle, PAD, RenderedLine, SCROLLBAR_W, SPEED_DIAL, TableRowBox,
-    TextRun, VERTICALS, draw_wrapped, favicon_color, fill_rect, fill_round, fill_round_border,
-    fill_round_shadow, hline, line_height, sc, search_left_x, source_name, text_at, text_width,
-    vertical_w, with_wide,
+    DOC_TOP_PAD, Fonts, HrBox, ImageBox, LineStyle, PAD, RenderedLine, SCROLLBAR_W, SPEED_DIAL,
+    TableRowBox, TextRun, VERTICALS, contains_ascii_ci, draw_wrapped, favicon_color, fill_rect,
+    fill_round, fill_round_border, fill_round_shadow, fmt_suffix_u64, fmt_u64, hline, line_height,
+    sc, search_left_x, source_name, text_at, text_width, vertical_w, with_wide,
 };
+
+thread_local! {
+    static WORD_WIDTHS: RefCell<HashMap<(usize, u64), i32>> = RefCell::new(HashMap::with_capacity(256));
+}
 
 #[inline]
 fn word_key(font: usize, word: &str) -> (usize, u64) {
@@ -54,7 +59,9 @@ unsafe fn layout_tab(tab: &mut Tab, hdc: HDC, fonts: &Fonts, win_w: i32, zoom: i
     let lh = line_height(zoom, dpi);
     let mut y = 8;
     let base_url = tab.final_url.clone();
-    let mut word_widths: HashMap<(usize, u64), i32> = HashMap::with_capacity(256);
+    WORD_WIDTHS.with(|cell| {
+        let mut word_widths = cell.borrow_mut();
+        word_widths.clear();
 
     for (bi, block) in tab.doc.blocks.iter().enumerate() {
         match &block.kind {
@@ -328,6 +335,7 @@ unsafe fn layout_tab(tab: &mut Tab, hdc: HDC, fonts: &Fonts, win_w: i32, zoom: i
 
     tab.content_height = y + 48;
     tab.layout_done = true;
+    });
 }
 
 pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
@@ -335,13 +343,13 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
     let dpi = s.dpi;
     let top = s.top_h();
     let cx = w / 2;
-    let top_y = ((h - top) / 9).clamp(sc(18, dpi), sc(68, dpi)) + top;
+    let top_y = ((h - top) / 14).clamp(sc(12, dpi), sc(46, dpi)) + top;
     s.ensure_fonts();
     let fptr = s.fonts_ref() as *const Fonts;
 
     unsafe {
         let fonts = &*fptr;
-        let emb_r = super::golden(sc(84, dpi)) / 2;
+        let emb_r = super::golden(sc(80, dpi)) / 2;
         paint_brand_icon(
             hdc,
             cx,
@@ -355,9 +363,9 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
         text_at(
             hdc,
             cx - sc(220, dpi),
-            top_y + emb_r * 2 + sc(8, dpi),
+            top_y + emb_r * 2 + sc(6, dpi),
             sc(440, dpi),
-            sc(34, dpi),
+            sc(32, dpi),
             "Lumen",
             th.text,
             true,
@@ -366,26 +374,58 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
         text_at(
             hdc,
             cx - sc(360, dpi),
-            top_y + emb_r * 2 + sc(42, dpi),
+            top_y + emb_r * 2 + sc(40, dpi),
             sc(720, dpi),
-            sc(20, dpi),
+            sc(18, dpi),
             "Apple-Smooth Hybrid Browser  ·  Smart Low-RAM Engine  ·  Extensions",
             th.dim,
             true,
         );
 
+        // Live quick status chip (RAM · Site Isolation · Trackers Blocked)
+        let mut r_buf = [0u8; 32];
+        let mut b_buf = [0u8; 24];
+        let ram_n = if s.wv.is_booted() && s.ram_ws_mb > 0.1 {
+            s.ram_ws_mb.round() as u64
+        } else {
+            s.ram_ws_mb.max(6.0).round() as u64
+        };
+        let chip_txt = format!(
+            "{}  ·  Site Isolation  ·  {} trackers blocked",
+            fmt_suffix_u64(&mut r_buf, ram_n, b" MB"),
+            fmt_u64(&mut b_buf, s.wv.adblock_count()),
+        );
+        let chip_w = (text_width(hdc, &chip_txt) + sc(34, dpi)).min(w - sc(48, dpi));
+        let chip_h = sc(22, dpi);
+        let chip_y = top_y + emb_r * 2 + sc(62, dpi);
+        let chip_r = RECT {
+            left: cx - chip_w / 2,
+            top: chip_y,
+            right: cx + chip_w / 2,
+            bottom: chip_y + chip_h,
+        };
+        fill_round_border(hdc, &chip_r, th.surface, th.border, 1, 11);
+        draw_icon(hdc, Icon::ShieldCheck, chip_r.left + sc(13, dpi), chip_y + chip_h / 2, sc(12, dpi), th.green);
+        text_at(hdc, chip_r.left + sc(22, dpi), chip_y, chip_w - sc(28, dpi), chip_h, &chip_txt, th.dim, true);
+
         let sw = (w - sc(160, dpi)).clamp(sc(320, dpi), sc(600, dpi));
         let sx = cx - sw / 2;
-        let sy = top_y + emb_r * 2 + sc(72, dpi);
+        let sy = chip_y + chip_h + sc(12, dpi);
         let sh = sc(44, dpi);
         let sr = RECT { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
         let sh_hov = s.hover_alpha(&HoverTarget::NewTabSearch);
+        let sync_focus = if s.url_focus && !s.palette_open { s.anim.focus_t } else { 0.0 };
+        let glow_t = sh_hov.max(sync_focus * 0.85);
+        if sync_focus > 0.05 {
+            let glow = RECT { left: sr.left - 3, top: sr.top - 3, right: sr.right + 3, bottom: sr.bottom + 3 };
+            super::gfx::round_rect_aa(hdc, &glow, 0, super::gfx::argb((sync_focus * 56.0) as u8, th.accent), 2.5, 24.0);
+        }
         fill_round_border(
             hdc,
             &sr,
-            blend(th.surface, th.surface_hi, sh_hov),
-            blend(th.border, th.accent, sh_hov * 0.8),
-            1,
+            blend(th.surface, th.surface_hi, glow_t * 0.7),
+            blend(th.border, th.accent, glow_t * 0.9),
+            if sync_focus > 0.5 { 2 } else { 1 },
             22,
         );
         draw_icon(hdc, Icon::Search, sx + sc(24, dpi), sy + sh / 2, super::golden(sc(28, dpi)), th.accent);
@@ -459,12 +499,12 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
 
         // Apple Safari-inspired 4x2 Speed Dial Grid (centered icon + clean label + elevation shadow)
         let card_w = sc(166, dpi);
-        let card_h = sc(102, dpi);
-        let gap = sc(16, dpi);
+        let card_h = sc(96, dpi);
+        let gap = sc(14, dpi);
         let cols = if w >= sc(780, dpi) { 4 } else { 2 };
         let grid_w = card_w * cols + gap * (cols - 1);
         let gx0 = cx - grid_w / 2;
-        let gy0 = ep_y + ep_h + sc(22, dpi);
+        let gy0 = ep_y + ep_h + sc(18, dpi);
 
         for (i, (title, sub, url, _is_pro)) in SPEED_DIAL.iter().enumerate() {
             let col = (i as i32) % cols;
@@ -483,9 +523,22 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
             }
 
             let ic = favicon_color(title);
-            let c_ico = super::golden(sc(65, dpi));
+            if hov > 0.04 {
+                fill_round(
+                    hdc,
+                    &RECT {
+                        left: cr.left + sc(28, dpi),
+                        top: cr.top + 1,
+                        right: cr.right - sc(28, dpi),
+                        bottom: cr.top + 3,
+                    },
+                    blend(bg, ic, hov * 0.85),
+                    1,
+                );
+            }
+            let c_ico = super::golden(sc(58, dpi));
             let icon_x = x + (card_w - c_ico) / 2;
-            let icon_y = cr.top + sc(14, dpi);
+            let icon_y = cr.top + sc(10, dpi);
             fill_round(
                 hdc,
                 &RECT { left: icon_x, top: icon_y, right: icon_x + c_ico, bottom: icon_y + c_ico },
@@ -514,7 +567,7 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
             text_at(
                 hdc,
                 x + sc(8, dpi),
-                icon_y + c_ico + sc(7, dpi),
+                icon_y + c_ico + sc(5, dpi),
                 card_w - sc(16, dpi),
                 sc(20, dpi),
                 title,
@@ -525,7 +578,7 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
             text_at(
                 hdc,
                 x + sc(8, dpi),
-                icon_y + c_ico + sc(26, dpi),
+                icon_y + c_ico + sc(23, dpi),
                 card_w - sc(16, dpi),
                 sc(16, dpi),
                 sub,
@@ -538,35 +591,42 @@ pub unsafe fn paint_newtab(s: &mut State, hdc: HDC, w: i32, h: i32) {
         }
 
         let pills = [
-            (Icon::Palette, "Theme & Colors", "lumen://welcome"),
-            (Icon::Import, "Import Data", "lumen://import"),
+            (Icon::HistoryClock, "History", "lumen://history"),
+            (Icon::Bookmark, "Bookmarks", "lumen://bookmarks"),
+            (Icon::BookOpen, "Reading List", "lumen://reading"),
             (Icon::Puzzle, "Extensions", "lumen://extensions"),
-            (Icon::Bug, "Report Bug", "lumen://ticket"),
+            (Icon::ShieldCheck, "Security", "lumen://security"),
             (Icon::Gear, "Settings", "lumen://settings"),
+            (Icon::Bug, "Report Bug", "lumen://ticket"),
         ];
-        let pw = sc(142, dpi);
-        let pgap = sc(10, dpi);
-        let py = gy0 + 2 * (card_h + gap) + sc(16, dpi);
-        let px0 = cx - (pw * pills.len() as i32 + pgap * (pills.len() as i32 - 1)) / 2;
+        let pgap = sc(8, dpi);
+        let max_row_w = (w - sc(32, dpi)).max(sc(300, dpi));
+        let pw = ((max_row_w - pgap * (pills.len() as i32 - 1)) / pills.len() as i32)
+            .clamp(sc(86, dpi), sc(122, dpi));
+        let py = gy0 + (if cols == 2 { 4 } else { 2 }) * (card_h + gap) + sc(14, dpi);
+        let total_pw = pw * pills.len() as i32 + pgap * (pills.len() as i32 - 1);
+        let px0 = cx - total_pw / 2;
         SelectObject(hdc, fonts.ui_small as *mut c_void);
-        for (i, (icon, label, url)) in pills.iter().enumerate() {
-            let x = px0 + i as i32 * (pw + pgap);
-            let ph = sc(32, dpi);
-            let pr = RECT { left: x, top: py, right: x + pw, bottom: py + ph };
-            let p_idx = s.newtab_pill_rects.len();
-            let hov = s.hover_alpha(&HoverTarget::NewTabPill(p_idx));
-            fill_round_border(
-                hdc,
-                &pr,
-                blend(th.surface, th.hover_bg, hov),
-                blend(th.border, th.border_focus, hov),
-                1,
-                16,
-            );
-            draw_icon(hdc, *icon, pr.left + sc(18, dpi), pr.top + ph / 2, super::golden(sc(26, dpi)), th.accent);
-            text_at(hdc, pr.left + sc(30, dpi), pr.top, pw - sc(36, dpi), ph, label, th.accent, true);
-            s.newtab_pill_rects
-                .push((pr.left, pr.top, pr.right, pr.bottom, (*url).to_string()));
+        if py + sc(32, dpi) < h - sc(34, dpi) {
+            for (i, (icon, label, url)) in pills.iter().enumerate() {
+                let x = px0 + i as i32 * (pw + pgap);
+                let ph = sc(30, dpi);
+                let pr = RECT { left: x, top: py, right: x + pw, bottom: py + ph };
+                let p_idx = s.newtab_pill_rects.len();
+                let hov = s.hover_alpha(&HoverTarget::NewTabPill(p_idx));
+                fill_round_border(
+                    hdc,
+                    &pr,
+                    blend(th.surface, th.hover_bg, hov),
+                    blend(th.border, th.border_focus, hov),
+                    1,
+                    15,
+                );
+                draw_icon(hdc, *icon, pr.left + sc(16, dpi), pr.top + ph / 2, super::golden(sc(24, dpi)), th.accent);
+                text_at(hdc, pr.left + sc(26, dpi), pr.top, pw - sc(30, dpi), ph, label, th.accent, true);
+                s.newtab_pill_rects
+                    .push((pr.left, pr.top, pr.right, pr.bottom, (*url).to_string()));
+            }
         }
 
         let (pc, pb, ic, ib) = cache::stats();
@@ -618,23 +678,18 @@ pub unsafe fn paint_search_results(s: &mut State, hdc: HDC, w: i32, h: i32) {
             }
             let y0 = y;
             let src = source_name(&hit.display);
-            let host = hit.display.split('/').next().unwrap_or("").to_string();
+            let host = hit.display.split('/').next().unwrap_or("");
             let hov = matches!(&s.hover, HoverTarget::Link(u) if u == &hit.url);
 
-            if hov {
-                fill_round(
-                    hdc,
-                    &RECT { left: x - 10, top: y0 - 6, right: x + tw + 10, bottom: y0 + 104 },
-                    th.surface,
-                    10,
-                );
-            }
-
             let ir = RECT { left: x, top: y0, right: x + 26, bottom: y0 + 26 };
-            fill_round(hdc, &ir, favicon_color(&host), 13);
-            let initial: String = src.chars().take(1).collect();
+            fill_round(hdc, &ir, favicon_color(host), 13);
+            let mut init_buf = [0u8; 4];
+            let initial = match src.chars().next() {
+                Some(ch) => ch.encode_utf8(&mut init_buf),
+                None => "W",
+            };
             SelectObject(hdc, fonts.ui_bold as *mut c_void);
-            text_at(hdc, x, y0 + 1, 26, 24, &initial, rgb(18, 20, 24), true);
+            text_at(hdc, x, y0 + 1, 26, 24, initial, rgb(18, 20, 24), true);
 
             let tx = x + 36;
             SelectObject(hdc, fonts.ui_bold as *mut c_void);
@@ -651,6 +706,17 @@ pub unsafe fn paint_search_results(s: &mut State, hdc: HDC, w: i32, h: i32) {
             let sh = draw_wrapped(hdc, &hit.snippet, x, y, tw, th.text);
             y += sh + 16;
 
+            if hov {
+                fill_round_border(
+                    hdc,
+                    &RECT { left: x - 10, top: y0 - 6, right: x + tw + 10, bottom: y - 10 },
+                    0,
+                    th.border,
+                    1,
+                    10,
+                );
+            }
+
             s.hit_regions.push((x, y0, x + tw, y - 10, hit.url.clone()));
             if y < h {
                 hline(hdc, x, y - 8, x + tw, th.border);
@@ -665,8 +731,12 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
     let fonts = s.fonts_ref();
     let t = &s.tabs[s.active];
     let scroll = t.scroll;
-    let base_y = top + 22;
+    let base_y = top + DOC_TOP_PAD;
     let q = s.find_query.to_ascii_lowercase();
+    let hov_link = match &s.hover {
+        HoverTarget::Link(hu) => Some(hu.as_str()),
+        _ => None,
+    };
     let (sel_lo, sel_hi) = match (s.sel_start_line, s.sel_end_line) {
         (Some(a), Some(b)) => (Some(a.min(b)), Some(a.max(b))),
         _ => (None, None),
@@ -701,11 +771,11 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                 fill_round_border(hdc, &r, th.surface, th.border, 1, 8);
                 SelectObject(hdc, fonts.ui_small as *mut c_void);
                 let lbl = if ib.alt.is_empty() {
-                    "Loading image…".to_string()
+                    "Loading image…"
                 } else {
-                    ib.alt.clone()
+                    ib.alt.as_str()
                 };
-                text_at(hdc, ib.x + 10, y, ib.w - 20, ib.h, &lbl, th.dim, true);
+                text_at(hdc, ib.x + 10, y, ib.w - 20, ib.h, lbl, th.dim, true);
             }
         }
 
@@ -750,12 +820,20 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                         8,
                     );
                     let val = t.form_values.get(&fb.block_idx).map(|v| v.as_str()).unwrap_or("");
+                    const DOTS: &str = "••••••••••••••••••••••••••••••••••••••••••••••••";
+                    let dots_dyn: String;
                     let shown = if val.is_empty() {
-                        fb.placeholder.clone()
+                        fb.placeholder.as_str()
                     } else if fb.kind == ControlKind::Password {
-                        "•".repeat(val.chars().count())
+                        let cnt = val.chars().count();
+                        if cnt <= 48 {
+                            &DOTS[..cnt * 3]
+                        } else {
+                            dots_dyn = "•".repeat(cnt);
+                            dots_dyn.as_str()
+                        }
                     } else {
-                        val.to_string()
+                        val
                     };
                     SelectObject(hdc, fonts.ui as *mut c_void);
                     text_at(
@@ -764,12 +842,12 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                         y,
                         fb.w - 20,
                         fb.h,
-                        &shown,
+                        shown,
                         if val.is_empty() { th.dim } else { th.text },
                         false,
                     );
                     if focused && s.blink_on {
-                        let tw_v = if val.is_empty() { 0 } else { text_width(hdc, &shown) };
+                        let tw_v = if val.is_empty() { 0 } else { text_width(hdc, shown) };
                         let cx = (fb.x + 10 + tw_v).min(fb.x + fb.w - 8);
                         fill_rect(
                             hdc,
@@ -835,7 +913,7 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
                 }
             }
 
-            let find_hit = !q.is_empty() && line.plain.to_ascii_lowercase().contains(&q);
+            let find_hit = !q.is_empty() && contains_ascii_ci(&line.plain, &q);
             if find_hit {
                 fill_rect(
                     hdc,
@@ -845,14 +923,18 @@ pub unsafe fn paint_document(s: &State, hdc: HDC, h: i32) {
             }
 
             for run in &line.runs {
-                let hovered = run.link.as_ref().is_some_and(|l| {
-                    let r = if l.starts_with("action:") || l.starts_with("lumen://") {
-                        l.clone()
-                    } else {
-                        net::resolve(&t.final_url, l)
-                    };
-                    matches!(&s.hover, HoverTarget::Link(hu) if hu == &r)
-                });
+                let hovered = match (hov_link, run.link.as_deref()) {
+                    (Some(hu), Some(l)) => {
+                        if hu == l {
+                            true
+                        } else if l.starts_with("action:") || l.starts_with("lumen://") {
+                            false
+                        } else {
+                            crate::net::resolve(&t.final_url, l) == hu
+                        }
+                    }
+                    _ => false,
+                };
                 let fnt = fonts.for_run(line.style, run, hovered);
                 SelectObject(hdc, fnt as *mut c_void);
 

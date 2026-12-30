@@ -41,6 +41,7 @@ use ui::{
     sc, system_dpi, window_dpi,
 };
 use webview::{WebViewManager, WvEvent};
+use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, SetDllDirectoryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DestroyIcon, DispatchMessageW,
@@ -88,7 +89,7 @@ fn main() {
     {
         "lumen://welcome".to_string()
     } else {
-        home
+        home.clone()
     };
     if let Ok(t) = std::env::var("LUMEN_THEME") {
         if t.eq_ignore_ascii_case("light") {
@@ -116,24 +117,45 @@ fn main() {
     let (ext_tx, ext_rx) = channel::<ExtJobResult>();
     let (browser_tx, browser_rx) = channel::<Vec<import::BrowserSource>>();
     let (mem_tx, mem_rx) = channel::<(f64, f64, usize)>();
+    let (hist_tx, hist_rx) = channel::<Vec<String>>();
+    let (warmup_done_tx, warmup_done_rx) = channel::<()>();
+
+    // Restore session only when launching normally on blank page and not running benchmarks
+    let restored_session: Vec<(String, bool)> =
+        if home == "about:blank" && settings.restore_session && !app::state::skip_session() {
+            store::load_session()
+                .into_iter()
+                .filter(|(u, _)| !u.is_empty())
+                .take(ui::MAX_TABS)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     // Overlap initial HTTP(S) Lite fetch with Win32 window registration & creation
     let first_target = normalize(&initial_url, settings.search_engine);
     let mut prestarted_lite: Option<(String, Instant)> = None;
-    if let Ok(security::Target::Web(ref u)) = first_target {
-        if !adblock::needs_pro_engine(u, settings.engine_policy) {
-            let fetch_u = u.clone();
-            let fetch_tx = tx.clone();
-            prestarted_lite = Some((u.clone(), Instant::now()));
-            std::thread::spawn(move || {
-                let r = net::fetch_page(&fetch_u, true, None);
-                let _ = fetch_tx.send(FetchMsg {
-                    tab_id: 1,
-                    nav_gen: 1,
-                    result: r,
+    if restored_session.is_empty() {
+        if let Ok(security::Target::Web(ref u)) = first_target {
+            if !adblock::needs_pro_engine(u, settings.engine_policy) {
+                let cleaned = if settings.strip_tracking {
+                    security::strip_tracking_params(u)
+                } else {
+                    u.clone()
+                };
+                let fetch_u = cleaned.clone();
+                let fetch_tx = tx.clone();
+                prestarted_lite = Some((cleaned, Instant::now()));
+                std::thread::spawn(move || {
+                    let r = net::fetch_page(&fetch_u, true, None);
+                    let _ = fetch_tx.send(FetchMsg {
+                        tab_id: 1,
+                        nav_gen: 1,
+                        result: r,
+                    });
+                    net::notify_ui();
                 });
-                net::notify_ui();
-            });
+            }
         }
     }
 
@@ -172,13 +194,18 @@ fn main() {
         let init_w = sc(1280, init_dpi).min(sw - 32).max(640);
         let init_h = sc(800, init_dpi).min(sh - 48).max(480);
 
+        let quiet = std::env::var("LUMEN_QUIET").is_ok();
+        let offscreen = std::env::var("LUMEN_OFFSCREEN").is_ok();
+        let win_x = if offscreen { -32000 } else { CW_USEDEFAULT };
+        let win_y = if offscreen { -32000 } else { CW_USEDEFAULT };
+
         let hwnd = CreateWindowExW(
             0,
             CLASS.as_ptr(),
             TITLE.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            win_x,
+            win_y,
             init_w,
             init_h,
             std::ptr::null_mut(),
@@ -215,12 +242,30 @@ fn main() {
         );
         wv.dark_ui = settings.dark_mode;
         wv.set_google_email_hint(&settings.google_account);
+        wv.set_shield_disabled_hosts(&settings.shield_allowlist);
+        wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
+        let (init_tabs, next_tab_id) = if !restored_session.is_empty() {
+            let mut list = Vec::with_capacity(restored_session.len());
+            let mut id = 1u64;
+            for (u, pinned) in &restored_session {
+                let mut t = Tab::new(id, u.clone());
+                t.pinned = *pinned;
+                if *pinned {
+                    wv.set_keep_awake(id, true);
+                }
+                list.push(t);
+                id += 1;
+            }
+            (list, id)
+        } else {
+            (vec![Tab::new(1, first_url)], 2)
+        };
         let mut state = Box::new(State {
             hwnd,
             dpi: real_dpi,
             dpi_aware,
-            next_tab_id: 2,
-            tabs: vec![Tab::new(1, first_url)],
+            next_tab_id,
+            tabs: init_tabs,
             active: 0,
             closed_tabs: Vec::new(),
             settings,
@@ -234,6 +279,13 @@ fn main() {
             profile_open: false,
             ext_popup_open: false,
             bm_overflow_open: false,
+            shield_popup_open: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            toast_msg: String::new(),
+            toast_is_err: false,
+            toast_until: None,
             context_menu: None,
             last_ctx_kind: "none",
             last_ctx_items: 0,
@@ -247,6 +299,10 @@ fn main() {
             ext_rx,
             browser_rx,
             mem_rx,
+            history_rx: hist_rx,
+            warmup_done_rx,
+            history_cache: Vec::new(),
+            history_loaded: false,
             favicons: HashMap::new(),
             fav_pending: HashSet::new(),
             size: (init_w, init_h),
@@ -304,6 +360,9 @@ fn main() {
             cdp_purges: 0,
             oom_guard: memopt::OomGuard::default(),
             oom_recoveries: 0,
+            tracking_stripped: 0,
+            homograph_blocked: 0,
+            is_minimized: false,
             ext_ui_opened: 0,
             google_session_active: false,
             store_installed: 0,
@@ -352,17 +411,43 @@ fn main() {
             t.status = "loading…".into();
             state.navs += 1;
             state.caret_pos = pre_u.len();
-            store::add_history(pre_u);
+            state.record_history(pre_u);
+            state.sync_tab_security(0);
             let h_fav = host_of(pre_u);
             request_favicon(&mut state, &h_fav);
+        } else if !restored_session.is_empty() {
+            let first = restored_session[0].0.clone();
+            navigate(&mut state, &first, false);
         } else if adblock::needs_pro_engine(&state.tabs[0].url, state.settings.engine_policy) {
             state.wv.prewarm_env();
         }
-        if std::env::var("LUMEN_QUIET").is_err() {
+        if offscreen {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                -32000,
+                -32000,
+                init_w,
+                init_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            ShowWindow(hwnd, 4);
+        } else if quiet {
+            ShowWindow(hwnd, 7);
+        } else {
             ShowWindow(hwnd, 9);
         }
-        if prestarted_lite.is_none() {
+        if prestarted_lite.is_none() && restored_session.is_empty() {
             navigate(&mut state, &initial_url, false);
+        }
+        if !quiet || offscreen {
+            UpdateWindow(hwnd);
+        }
+        if state.tabs.iter().all(|t| t.engine == EngineMode::Lite) && !state.wv.is_booted() {
+            let (_, ws, priv_u) = memopt::trim_startup_working_set();
+            state.ram_ws_mb = ws;
+            state.ram_priv_mb = priv_u;
+            state.ram_procs = 1;
         }
 
         let search_pre_url = store::SEARCH_ENGINES
@@ -371,6 +456,9 @@ fn main() {
         std::thread::spawn(move || {
             let m = memopt::tree_memory_mb();
             let _ = mem_tx.send(m);
+            net::notify_ui();
+            let hist = store::history();
+            let _ = hist_tx.send(hist);
             net::notify_ui();
             if let Some(su) = search_pre_url {
                 net::preconnect(&su);
@@ -384,6 +472,8 @@ fn main() {
                     net::notify_ui();
                 }
             }
+            let _ = warmup_done_tx.send(());
+            net::notify_ui();
         });
 
         let mut msg: MSG = std::mem::zeroed();

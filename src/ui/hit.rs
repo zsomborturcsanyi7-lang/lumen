@@ -1,13 +1,16 @@
 //! Hit testing, UI geometry, context menu, and omnibox data structures.
 
-use crate::app::state::State;
+use crate::app::state::{State, Tab};
 use crate::extstore;
 use crate::net;
 use crate::store;
 
 use super::icons::Icon;
-use super::popups::{MENU_ITEMS, PROFILE_ITEMS};
-use super::{EngineMode, PAD, SCROLLBAR_W, TAB_W_DEFAULT, bar_h, sc, tab_h, top_h};
+use super::popups::{MENU_ITEMS, PROFILE_ITEMS, SHIELD_ROW_COUNT};
+use super::{
+    DOC_TOP_PAD, EngineMode, PAD, SCROLLBAR_W, TAB_W_DEFAULT, bar_h, contains_ascii_ci, sc,
+    tab_h_for,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoverTarget {
@@ -16,6 +19,7 @@ pub enum HoverTarget {
     Button(i32),
     Tab(usize),
     TabClose(usize),
+    TabMute(usize),
     NewTab,
     Bookmark(usize),
     BookmarkOverflowItem(usize),
@@ -23,6 +27,8 @@ pub enum HoverTarget {
     MenuItem(i32),
     ProfileItem(usize),
     ExtItem(usize),
+    ShieldItem(usize),
+    PaletteItem(usize),
     ContextItem(usize),
     OmniItem(usize),
     SpeedDial(usize),
@@ -31,6 +37,14 @@ pub enum HoverTarget {
     OnboardItem(usize),
     TicketItem(usize),
     Scrollbar,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteEntry {
+    pub icon: Icon,
+    pub label: String,
+    pub hint: &'static str,
+    pub action: String,
 }
 
 #[derive(Clone)]
@@ -74,22 +88,234 @@ pub struct ContextMenu {
 pub fn field_rect(w: i32, dpi: i32) -> (i32, i32) {
     let field_x = sc(142, dpi);
     let right_start = w - sc(226, dpi);
-    let field_w = (right_start - field_x).max(sc(140, dpi));
+    let field_w = (right_start - field_x).max(sc(96, dpi));
     (field_x, field_w)
+}
+
+pub fn pinned_tab_w(dpi: i32) -> i32 {
+    sc(36, dpi)
+}
+
+/// Single source of truth for tab `(left_x, width)` across `chrome.rs` and `hit.rs`.
+pub fn tab_span(tabs: &[Tab], idx: usize, win_w: i32, dpi: i32) -> (i32, i32) {
+    let bx0 = sc(44, dpi);
+    let win_btns_w = sc(144, dpi);
+    let plus_w = sc(34, dpi);
+    let pin_w = pinned_tab_w(dpi);
+    let pinned_cnt = tabs.iter().filter(|t| t.pinned).count() as i32;
+    let reg_cnt = (tabs.len() as i32 - pinned_cnt).max(1);
+    let avail = (win_w - bx0 - win_btns_w - plus_w - 16 - pinned_cnt * pin_w).max(sc(72, dpi));
+    let def_w = sc(TAB_W_DEFAULT, dpi);
+    let reg_w = (avail / reg_cnt).clamp(sc(68, dpi), def_w);
+    let mut x = bx0;
+    for (i, t) in tabs.iter().enumerate() {
+        let tw = if t.pinned { pin_w } else { reg_w };
+        if i == idx {
+            return (x, tw);
+        }
+        x += tw;
+    }
+    (x, reg_w)
+}
+
+pub fn new_tab_btn_x(tabs: &[Tab], win_w: i32, dpi: i32) -> i32 {
+    if tabs.is_empty() {
+        sc(44, dpi)
+    } else {
+        let (lx, lw) = tab_span(tabs, tabs.len() - 1, win_w, dpi);
+        lx + lw
+    }
+}
+
+pub fn tab_mute_rect(left: i32, tw: i32, th_px: i32, dpi: i32, pinned: bool) -> Option<(i32, i32, i32, i32)> {
+    if pinned {
+        return None;
+    }
+    if tw >= sc(102, dpi) {
+        Some((left + tw - sc(48, dpi), sc(7, dpi), left + tw - sc(28, dpi), th_px - sc(6, dpi)))
+    } else {
+        Some((left + sc(6, dpi), sc(6, dpi), left + sc(28, dpi), th_px - sc(6, dpi)))
+    }
+}
+
+pub fn shield_badge_rect(field_x: i32, fy: i32, fh: i32, dpi: i32) -> (i32, i32, i32, i32) {
+    (field_x + sc(4, dpi), fy + sc(3, dpi), field_x + sc(34, dpi), fy + fh - sc(3, dpi))
+}
+
+pub fn shield_popup_rect(w: i32, th_px: i32, bh_px: i32, dpi: i32, field_x: i32) -> (i32, i32, i32, i32) {
+    let pw = sc(312, dpi).min((w - sc(24, dpi)).max(sc(220, dpi)));
+    let px = field_x.clamp(8, (w - pw - 8).max(8));
+    let py = th_px + bh_px;
+    let ph = sc(104, dpi) + SHIELD_ROW_COUNT as i32 * sc(32, dpi) + sc(12, dpi);
+    (px, py, px + pw, py + ph)
+}
+
+pub fn palette_rect(w: i32, h: i32, dpi: i32, rows: usize) -> (i32, i32, i32, i32) {
+    let pw = sc(560, dpi).min((w - sc(40, dpi)).max(sc(300, dpi)));
+    let px = (w - pw) / 2;
+    let py = (h / 6).clamp(sc(64, dpi), sc(140, dpi));
+    let vis = rows.min(10).max(1) as i32;
+    let ph = sc(56, dpi) + vis * sc(34, dpi) + sc(14, dpi);
+    (px, py, px + pw, (py + ph).min(h - sc(20, dpi)))
+}
+
+fn fuzzy_match_score(label: &str, hint: &str, query_lower: &str) -> Option<i32> {
+    if query_lower.is_empty() {
+        return Some(1);
+    }
+    if contains_ascii_ci(label, query_lower) {
+        return Some(100 - label.len().min(60) as i32);
+    }
+    if contains_ascii_ci(hint, query_lower) {
+        return Some(40);
+    }
+    let mut qi = query_lower.bytes().peekable();
+    let mut matched = 0i32;
+    for b in label.bytes() {
+        let bl = b.to_ascii_lowercase();
+        if let Some(&q) = qi.peek() {
+            if bl == q {
+                qi.next();
+                matched += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if qi.peek().is_none() { Some(10 + matched) } else { None }
+}
+
+/// Shared single source of truth for Command Palette items used by both `popups.rs` and `app/events.rs`.
+pub fn palette_items(s: &State) -> Vec<PaletteEntry> {
+    let q = s.palette_query.trim().to_ascii_lowercase();
+    let active_tab = &s.tabs[s.active];
+    let host = super::host_slice(&active_tab.url);
+    let mut pool: Vec<PaletteEntry> = Vec::with_capacity(42);
+
+    pool.push(PaletteEntry { icon: Icon::Plus, label: "New Tab".into(), hint: "Ctrl+T", action: "cmd:newtab".into() });
+    pool.push(PaletteEntry { icon: Icon::Reload, label: "Reload Page".into(), hint: "F5", action: "cmd:reload".into() });
+    pool.push(PaletteEntry { icon: Icon::Reload, label: "Hard Reload".into(), hint: "Ctrl+Shift+R", action: "cmd:hard_reload".into() });
+    pool.push(PaletteEntry {
+        icon: Icon::Pin,
+        label: if active_tab.pinned { "Unpin Current Tab" } else { "Pin Current Tab" }.into(),
+        hint: "Tab",
+        action: "action:toggle_pin_active".into(),
+    });
+    pool.push(PaletteEntry {
+        icon: if active_tab.muted { Icon::VolumeOn } else { Icon::VolumeOff },
+        label: if active_tab.muted { "Unmute Current Tab" } else { "Mute Current Tab" }.into(),
+        hint: "Ctrl+M",
+        action: "action:toggle_mute_active".into(),
+    });
+    pool.push(PaletteEntry { icon: Icon::Copy, label: "Duplicate Current Tab".into(), hint: "", action: "action:duplicate_tab".into() });
+    pool.push(PaletteEntry { icon: Icon::Close, label: "Close Tabs to Right".into(), hint: "", action: "action:close_tabs_right".into() });
+    pool.push(PaletteEntry { icon: Icon::HistoryClock, label: "Reopen Closed Tab".into(), hint: "Ctrl+Shift+T", action: "cmd:reopen_tab".into() });
+    pool.push(PaletteEntry { icon: Icon::Save, label: "Save Page (HTML)".into(), hint: "Ctrl+S", action: "action:save_page".into() });
+    pool.push(PaletteEntry { icon: Icon::BookOpen, label: "Add Page to Reading List".into(), hint: "Ctrl+Shift+D", action: "action:reading_add".into() });
+    pool.push(PaletteEntry { icon: Icon::ShieldCheck, label: "Security & Privacy Dashboard".into(), hint: "lumen://security", action: "lumen://security".into() });
+    if active_tab.url.starts_with("http") && !host.is_empty() {
+        pool.push(PaletteEntry {
+            icon: if active_tab.shield_paused { Icon::ShieldCheck } else { Icon::ShieldAlert },
+            label: format!(
+                "{} Shield for {host}",
+                if active_tab.shield_paused { "Enable" } else { "Pause" }
+            ),
+            hint: "Site",
+            action: format!("action:toggle_site_shield:{host}"),
+        });
+    }
+    pool.push(PaletteEntry { icon: Icon::BookOpen, label: "Open Reading List".into(), hint: "lumen://reading", action: "lumen://reading".into() });
+    pool.push(PaletteEntry { icon: Icon::Bookmark, label: "Open Bookmarks".into(), hint: "Ctrl+B", action: "lumen://bookmarks".into() });
+    pool.push(PaletteEntry { icon: Icon::HistoryClock, label: "Open History".into(), hint: "Ctrl+H", action: "lumen://history".into() });
+    pool.push(PaletteEntry { icon: Icon::Download, label: "Open Downloads".into(), hint: "Ctrl+J", action: "lumen://downloads".into() });
+    pool.push(PaletteEntry { icon: Icon::Puzzle, label: "Extensions & Store".into(), hint: "lumen://extensions", action: "lumen://extensions".into() });
+    pool.push(PaletteEntry { icon: Icon::Gear, label: "Open Settings".into(), hint: "lumen://settings", action: "lumen://settings".into() });
+    pool.push(PaletteEntry { icon: Icon::Import, label: "Import from Chrome / Edge".into(), hint: "lumen://import", action: "lumen://import".into() });
+    pool.push(PaletteEntry { icon: Icon::Bug, label: "Report Bug / Feedback".into(), hint: "lumen://ticket", action: "lumen://ticket".into() });
+    pool.push(PaletteEntry { icon: Icon::Compress, label: "Trim Memory Now".into(), hint: "RAM", action: "action:trim_mem".into() });
+    pool.push(PaletteEntry { icon: Icon::Bolt, label: "Switch Engine (Pro / Lite)".into(), hint: "Tab", action: "action:toggle_engine".into() });
+    pool.push(PaletteEntry {
+        icon: if s.theme.dark { Icon::Sun } else { Icon::Moon },
+        label: if s.theme.dark { "Switch to Frosted Light Theme" } else { "Switch to Dark Obsidian Theme" }.into(),
+        hint: "Theme",
+        action: "action:toggle_theme".into(),
+    });
+    for (i, name) in crate::theme::ACCENT_NAMES_EN.iter().enumerate() {
+        pool.push(PaletteEntry {
+            icon: Icon::Palette,
+            label: format!("Accent Color: {name}"),
+            hint: "Theme",
+            action: format!("action:accent:{i}"),
+        });
+    }
+    pool.push(PaletteEntry {
+        icon: Icon::Command,
+        label: if s.settings.compact_tabs { "Use Standard Tab Bar Height" } else { "Use Compact Tab Bar Height" }.into(),
+        hint: "View",
+        action: "action:toggle_compact_tabs".into(),
+    });
+    pool.push(PaletteEntry {
+        icon: Icon::Shield,
+        label: if s.settings.adblock_enabled { "Disable Ad & Tracker Blocker" } else { "Enable Ad & Tracker Blocker" }.into(),
+        hint: "Shield",
+        action: "action:toggle_adblock".into(),
+    });
+    pool.push(PaletteEntry {
+        icon: Icon::Shield,
+        label: if s.settings.strip_tracking { "Disable Tracking Param Stripper" } else { "Enable Tracking Param Stripper" }.into(),
+        hint: "Privacy",
+        action: "action:toggle_strip_tracking".into(),
+    });
+    pool.push(PaletteEntry {
+        icon: Icon::ShieldAlert,
+        label: if s.settings.homograph_guard { "Disable Homograph Phishing Guard" } else { "Enable Homograph Phishing Guard" }.into(),
+        hint: "Security",
+        action: "action:toggle_homograph_guard".into(),
+    });
+    pool.push(PaletteEntry {
+        icon: Icon::HistoryClock,
+        label: if s.settings.restore_session { "Disable Session Restore on Restart" } else { "Enable Session Restore on Restart" }.into(),
+        hint: "Tabs",
+        action: "action:toggle_session_restore".into(),
+    });
+    pool.push(PaletteEntry { icon: Icon::Download, label: "Export Bookmarks (HTML)".into(), hint: "File", action: "action:export_bookmarks".into() });
+    pool.push(PaletteEntry { icon: Icon::Trash, label: "Clear All Cookies & Cache".into(), hint: "Privacy", action: "action:clear_cookies".into() });
+    pool.push(PaletteEntry { icon: Icon::Code, label: "Toggle Developer Tools".into(), hint: "F12", action: "cmd:devtools".into() });
+
+    if !q.is_empty() {
+        for b in s.bookmarks.iter().take(40) {
+            pool.push(PaletteEntry {
+                icon: Icon::Bookmark,
+                label: b.label.clone(),
+                hint: "Bookmark",
+                action: b.url.clone(),
+            });
+        }
+    }
+
+    let mut scored: Vec<(i32, usize, PaletteEntry)> = pool
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, e)| fuzzy_match_score(&e.label, e.hint, &q).map(|sc| (sc, idx, e)))
+        .collect();
+    if !q.is_empty() {
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
+    scored.into_iter().take(10).map(|(_, _, e)| e).collect()
 }
 
 pub fn tab_width(count: usize, win_w: i32, dpi: i32) -> i32 {
     let brand_w = sc(44, dpi);
     let win_btns_w = sc(144, dpi);
-    let th_px = tab_h(dpi);
+    let plus_w = sc(34, dpi);
     let def_w = sc(TAB_W_DEFAULT, dpi);
     if count <= 5 {
         def_w.min(
-            ((win_w - brand_w - win_btns_w - th_px - 16) / count.max(1) as i32).max(sc(76, dpi)),
+            ((win_w - brand_w - win_btns_w - plus_w - 16) / count.max(1) as i32).max(sc(76, dpi)),
         )
     } else {
-        let avail = (win_w - brand_w - win_btns_w - th_px - 16).max(sc(320, dpi));
-        (avail / count as i32).clamp(sc(72, dpi), def_w)
+        let avail = (win_w - brand_w - win_btns_w - plus_w - 16).max(sc(320, dpi));
+        (avail / count as i32).clamp(sc(68, dpi), def_w)
     }
 }
 
@@ -151,9 +377,23 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
     let w = s.size.0;
     let h = s.size.1;
     let dpi = s.dpi;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
-    let top = top_h(dpi);
+    let top = s.top_h();
+
+    if s.palette_open {
+        let rows = palette_items(s).len();
+        let (px0, py0, px1, py1) = palette_rect(w, h, dpi, rows);
+        let row_h = sc(34, dpi);
+        let list_y = py0 + sc(52, dpi);
+        if x >= px0 && x < px1 && y >= list_y && y < py1 {
+            let idx = ((y - list_y) / row_h).max(0) as usize;
+            if idx < rows.min(10) {
+                return HoverTarget::PaletteItem(idx);
+            }
+        }
+        return HoverTarget::None;
+    }
 
     if let Some(cm) = &s.context_menu {
         let cm_w = sc(244, dpi);
@@ -164,6 +404,21 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
             if idx < cm.items.len() {
                 return HoverTarget::ContextItem(idx);
             }
+        }
+    }
+
+    if s.shield_popup_open {
+        let (field_x, _) = field_rect(w, dpi);
+        let (sx0, sy0, sx1, sy1) = shield_popup_rect(w, th_px, bh_px, dpi, field_x);
+        if x >= sx0 && x < sx1 && y >= sy0 && y < sy1 {
+            let list_y = sy0 + sc(104, dpi);
+            if y >= list_y {
+                let idx = ((y - list_y) / sc(32, dpi)).max(0) as usize;
+                if idx < SHIELD_ROW_COUNT {
+                    return HoverTarget::ShieldItem(idx);
+                }
+            }
+            return HoverTarget::None;
         }
     }
 
@@ -227,7 +482,10 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
         }
     }
 
-    if s.url_focus && !s.omni_suggestions.is_empty() {
+    if s.url_focus
+        && !s.omni_suggestions.is_empty()
+        && (!s.tabs[s.active].is_new_tab() || !s.tabs[s.active].url.is_empty())
+    {
         let (field_x, field_w) = field_rect(w, dpi);
         let oy = th_px + bh_px - 4;
         let row_h = sc(30, dpi);
@@ -253,36 +511,50 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
         if x >= w - sc(138, dpi) {
             return HoverTarget::Button(40);
         }
-        let bx0 = sc(44, dpi);
-        let tw = tab_width(s.tabs.len(), w, dpi);
         for i in 0..s.tabs.len() {
-            let tx = bx0 + i as i32 * tw;
+            let (tx, tw) = tab_span(&s.tabs, i, w, dpi);
             if x >= tx && x < tx + tw {
-                if x >= tx + tw - sc(26, dpi) {
+                let t = &s.tabs[i];
+                if !t.pinned && x >= tx + tw - sc(26, dpi) {
                     return HoverTarget::TabClose(i);
+                }
+                if t.playing_audio || t.muted || t.keep_awake {
+                    if let Some((mx0, my0, mx1, my1)) = tab_mute_rect(tx, tw, th_px, dpi, t.pinned) {
+                        if x >= mx0 && x < mx1 && y >= my0 && y < my1 {
+                            return HoverTarget::TabMute(i);
+                        }
+                    }
                 }
                 return HoverTarget::Tab(i);
             }
         }
-        let nx = bx0 + s.tabs.len() as i32 * tw;
-        if x >= nx && x < nx + th_px {
+        let nx = new_tab_btn_x(&s.tabs, w, dpi);
+        if x >= nx && x < nx + sc(34, dpi) {
             return HoverTarget::NewTab;
         }
         return HoverTarget::None;
     }
 
     if y < th_px + bh_px {
+        let nav_sz = super::golden(bh_px);
+        let nav_y = th_px + (bh_px - nav_sz) / 2;
         for (i, bx) in [10, 42, 74, 106].iter().enumerate() {
             let ix = sc(*bx, dpi);
             if x >= ix
-                && x < ix + sc(28, dpi)
-                && y >= th_px + sc(8, dpi)
-                && y < th_px + sc(38, dpi)
+                && x < ix + nav_sz + sc(2, dpi)
+                && y >= nav_y - 2
+                && y < nav_y + nav_sz + 2
             {
                 return HoverTarget::Button(i as i32);
             }
         }
         let (fx, fw) = field_rect(w, dpi);
+        let fy = th_px + sc(6, dpi);
+        let fh = sc(32, dpi);
+        let (sb0, sb1, sb2, sb3) = shield_badge_rect(fx, fy, fh, dpi);
+        if x >= sb0 && x < sb2 && y >= sb1 && y < sb3 {
+            return HoverTarget::Button(23); // Security & Privacy Shield popup
+        }
         if x >= fx + fw - sc(32, dpi) && x < fx + fw - sc(4, dpi) {
             return HoverTarget::Button(20);
         }
@@ -293,6 +565,7 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
             return HoverTarget::Button(21);
         }
         if extstore::detect_store_target(&s.tabs[s.active].url).is_some()
+            && fw >= sc(280, dpi)
             && x >= fx + fw - sc(196, dpi)
             && x < fx + fw - sc(104, dpi)
         {
@@ -372,7 +645,7 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
         }
     }
 
-    let py = y - top - 26 + t.scroll;
+    let py = y - top - DOC_TOP_PAD + t.scroll;
     for fb in &t.form_boxes {
         if x >= fb.x && x < fb.x + fb.w && py >= fb.y && py < fb.y + fb.h {
             return HoverTarget::Form(fb.block_idx);
@@ -419,6 +692,40 @@ pub fn hit_test(s: &State, x: i32, y: i32) -> HoverTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_span_packs_pinned_tabs_cleanly() {
+        let mut t1 = Tab::new(1, "https://example.com".into());
+        t1.pinned = true;
+        let t2 = Tab::new(2, "https://rust-lang.org".into());
+        let t3 = Tab::new(3, "about:blank".into());
+        let tabs = [t1, t2, t3];
+        let (x0, w0) = tab_span(&tabs, 0, 1280, 96);
+        let (x1, w1) = tab_span(&tabs, 1, 1280, 96);
+        let (x2, w2) = tab_span(&tabs, 2, 1280, 96);
+        assert_eq!(w0, pinned_tab_w(96));
+        assert!(w1 > w0 && w1 == w2);
+        assert_eq!(x1, x0 + w0);
+        assert_eq!(x2, x1 + w1);
+        assert_eq!(new_tab_btn_x(&tabs, 1280, 96), x2 + w2);
+        assert!(tab_mute_rect(x0, w0, 36, 96, true).is_none());
+        assert!(tab_mute_rect(x1, w1, 36, 96, false).is_some());
+    }
+
+    #[test]
+    fn fuzzy_palette_score_prefers_exact_substring() {
+        let s1 = fuzzy_match_score("Security & Privacy Dashboard", "lumen://security", "sec");
+        let s2 = fuzzy_match_score("Use Standard Tab Bar Height", "View", "sec");
+        assert!(s1.unwrap_or(0) > s2.unwrap_or(-1));
+        assert!(fuzzy_match_score("New Tab", "Ctrl+T", "nt").is_some());
+        assert!(fuzzy_match_score("New Tab", "Ctrl+T", "zzz").is_none());
+    }
+
+    #[test]
+    fn narrow_window_field_rect_stays_positive() {
+        let (fx, fw) = field_rect(420, 96);
+        assert!(fx > 0 && fw >= 96);
+    }
 
     #[test]
     fn bookmark_overflow_and_settings_do_not_collide() {

@@ -1,38 +1,68 @@
 //! Extension popup / options UI host window in WebView2,
-//! with active-tab query passing (`__tb_url`, `__tb_title`), dynamic auto-resizing,
-//! and internal option/dashboard window redirection.
+//! with active-tab query passing (`__tb_url`, `__tb_title`), multi-monitor clamping,
+//! dynamic auto-resizing, same-origin navigation hardening, and cached DWM theming.
 
 use std::path::Path;
-use std::sync::Once;
 use std::sync::atomic::Ordering;
+use std::sync::{Once, OnceLock};
 
-use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
+    COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+    COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS, COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2Controller,
+};
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, ExecuteScriptCompletedHandler,
-    NavigationCompletedEventHandler, NewWindowRequestedEventHandler, WebMessageReceivedEventHandler,
+    AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, WebMessageReceivedEventHandler,
     WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows_core::{HSTRING, PCWSTR, PWSTR};
-use windows_sys::Win32::Foundation::{HWND as SYS_HWND, LPARAM, LRESULT, POINT, RECT as SYS_RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Foundation::{
+    HWND as SYS_HWND, LPARAM, LRESULT, POINT, RECT as SYS_RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetSystemMetrics, IDC_ARROW, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOW, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowTextW,
-    ShowWindow, WM_CLOSE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_SYSMENU,
+    GetSystemMetrics, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOW, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
+    WM_CLOSE, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP, WS_SYSMENU,
 };
 
 use super::{WebViewManager, WvEvent};
-use crate::{extstore, net};
+use crate::{extstore, net, security};
 
 const EXT_POPUP_CLASS: &[u16] = &[
     'L' as u16, 'u' as u16, 'm' as u16, 'e' as u16, 'n' as u16, 'E' as u16, 'x' as u16,
     't' as u16, 'U' as u16, 'i' as u16, 0,
 ];
 static EXT_POPUP_REG: Once = Once::new();
+
+type FnDwmSetWindowAttribute =
+    unsafe extern "system" fn(SYS_HWND, u32, *const std::ffi::c_void, u32) -> i32;
+
+fn dwm_set_window_attr_fn() -> Option<FnDwmSetWindowAttribute> {
+    static FN: OnceLock<Option<FnDwmSetWindowAttribute>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+        let mut h = GetModuleHandleW(dll.as_ptr());
+        if h.is_null() {
+            h = LoadLibraryW(dll.as_ptr());
+        }
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"DwmSetWindowAttribute\0".as_ptr())?;
+        Some(std::mem::transmute::<_, FnDwmSetWindowAttribute>(p))
+    })
+}
 
 unsafe extern "system" fn ext_popup_wnd_proc(
     hwnd: SYS_HWND,
@@ -48,22 +78,42 @@ unsafe extern "system" fn ext_popup_wnd_proc(
 }
 
 unsafe fn set_ext_popup_dark(hwnd: SYS_HWND, dark: bool) {
-    type FnDwmSetWindowAttribute =
-        unsafe extern "system" fn(SYS_HWND, u32, *const std::ffi::c_void, u32) -> i32;
-    let dll: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+    let Some(f) = dwm_set_window_attr_fn() else {
+        return;
+    };
     unsafe {
-        let h = LoadLibraryW(dll.as_ptr());
-        if h.is_null() {
-            return;
-        }
-        if let Some(p) = GetProcAddress(h, b"DwmSetWindowAttribute\0".as_ptr()) {
-            let f: FnDwmSetWindowAttribute = std::mem::transmute(p);
-            let v: i32 = if dark { 1 } else { 0 };
-            let _ = f(hwnd, 20, &v as *const _ as *const std::ffi::c_void, 4);
-            let corner: i32 = 2;
-            let _ = f(hwnd, 33, &corner as *const _ as *const std::ffi::c_void, 4);
-        }
+        let v: i32 = if dark { 1 } else { 0 };
+        let _ = f(hwnd, 20, &v as *const _ as *const std::ffi::c_void, 4);
+        let corner: i32 = 2;
+        let _ = f(hwnd, 33, &corner as *const _ as *const std::ffi::c_void, 4);
     }
+}
+
+fn extension_origin_of(url: &str) -> Option<String> {
+    let low = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = if let Some(r) = low.strip_prefix("chrome-extension://") {
+        ("chrome-extension://", r)
+    } else if let Some(r) = low.strip_prefix("extension://") {
+        ("extension://", r)
+    } else {
+        return None;
+    };
+    let id = rest.split(['/', '?', '#']).next()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}{id}/"))
+}
+
+fn is_allowed_ext_popup_nav(url: &str, allowed_origin: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    if low == "about:blank" {
+        return true;
+    }
+    if low.starts_with("chrome-extension://") || low.starts_with("extension://") {
+        return allowed_origin.is_empty() || low.starts_with(allowed_origin);
+    }
+    security::is_safe_webview_nav(url, true)
 }
 
 fn attach_tab_query_params(ext_url: &str, active_tab_info: (&str, &str)) -> String {
@@ -76,6 +126,35 @@ fn attach_tab_query_params(ext_url: &str, active_tab_info: (&str, &str)) -> Stri
         net::url_encode(active_tab_info.0),
         net::url_encode(active_tab_info.1)
     )
+}
+
+unsafe fn monitor_work_area(pt: POINT) -> (i32, i32, i32, i32) {
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !mon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let r = mi.rcWork;
+                if r.right - r.left >= 400 && r.bottom - r.top >= 300 {
+                    return (r.left, r.top, r.right, r.bottom);
+                }
+            }
+        }
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
+        (0, 0, sw, (sh - 40).max(300))
+    }
+}
+
+fn clamp_popup_pos(pt: POINT, pop_w: i32, pop_h: i32, dpi: i32) -> (i32, i32) {
+    let sc = |v: i32| (v * dpi + 48) / 96;
+    let (wl, wt, wr, wb) = unsafe { monitor_work_area(pt) };
+    let max_x = (wr - pop_w - 8).max(wl + 8);
+    let max_y = (wb - pop_h - 8).max(wt + 8);
+    let px = (pt.x - pop_w + sc(32)).clamp(wl + 8, max_x);
+    let py = (pt.y + sc(4)).clamp(wt + 8, max_y);
+    (px, py)
 }
 
 impl WebViewManager {
@@ -119,13 +198,15 @@ impl WebViewManager {
         );
         self.ext_ui_anchor = anchor_client_xy;
         self.ext_ui_dpi = dpi;
-        self.ext_ui_is_options.store(prefer_options, Ordering::Relaxed);
+        self.ext_ui_is_options
+            .store(prefer_options, Ordering::Relaxed);
 
         let disp_name = extstore::read_manifest_name(Path::new(ext_dir), "Extension");
         let title = disp_name.clone();
 
         if self.env.is_none() {
-            self.pending_ext_ui = Some((ext_dir.to_string(), prefer_options, anchor_client_xy, dpi));
+            self.pending_ext_ui =
+                Some((ext_dir.to_string(), prefer_options, anchor_client_xy, dpi));
             self.ensure_env();
             return Ok(format!("Starting extension engine ({disp_name})…"));
         }
@@ -138,12 +219,20 @@ impl WebViewManager {
                 self.pending_ext_ui =
                     Some((ext_dir.to_string(), prefer_options, anchor_client_xy, dpi));
                 if !self.tabs.is_empty() {
-                    self.spawn_stage_and_sync();
+                    self.spawn_stage_and_sync(false);
                     return Ok(format!("Loading extension UI ({disp_name})…"));
                 }
-                String::new()
+                if !self.ext_ui_hwnd.is_null() {
+                    unsafe { ShowWindow(self.ext_ui_hwnd, SW_HIDE) };
+                }
+                return Ok(format!("Waiting for extension load ({disp_name})…"));
             }
         };
+        if let Some(orig) = extension_origin_of(&raw_ext_url) {
+            if let Ok(mut g) = self.ext_ui_origin.lock() {
+                *g = orig;
+            }
+        }
         let ext_url = attach_tab_query_params(&raw_ext_url, active_tab_info);
 
         let sc = |v: i32| (v * dpi + 48) / 96;
@@ -156,10 +245,7 @@ impl WebViewManager {
         };
         unsafe {
             ClientToScreen(self.parent.0 as SYS_HWND, &mut pt);
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let px = (pt.x - pop_w + sc(32)).clamp(8, (sw - pop_w - 8).max(8));
-            let py = (pt.y + sc(4)).clamp(8, (sh - pop_h - 48).max(8));
+            let (px, py) = clamp_popup_pos(pt, pop_w, pop_h, dpi);
 
             if self.ext_ui_hwnd.is_null() {
                 let instance = GetModuleHandleW(std::ptr::null());
@@ -200,6 +286,8 @@ impl WebViewManager {
                 }
                 set_ext_popup_dark(hwnd, self.dark_ui);
                 self.ext_ui_hwnd = hwnd;
+                self.ext_ui_hwnd_atomic
+                    .store(hwnd as isize, Ordering::Release);
             } else {
                 let tw: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
                 SetWindowTextW(self.ext_ui_hwnd, tw.as_ptr());
@@ -252,6 +340,7 @@ impl WebViewManager {
                         url: u_cb.clone(),
                         title: t_cb.clone(),
                     });
+                    crate::net::notify_ui();
                     Ok(())
                 },
             ));
@@ -261,7 +350,7 @@ impl WebViewManager {
     }
 
     pub fn resize_ext_ui(&self, w_css: i32, h_css: i32) {
-        if self.ext_ui_hwnd.is_null() {
+        if self.ext_ui_hwnd.is_null() || unsafe { IsWindow(self.ext_ui_hwnd) } == 0 {
             return;
         }
         let dpi = self.ext_ui_dpi.max(96);
@@ -281,10 +370,7 @@ impl WebViewManager {
         };
         unsafe {
             ClientToScreen(self.parent.0 as SYS_HWND, &mut pt);
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
-            let px = (pt.x - pop_w + sc(32)).clamp(8, (sw - pop_w - 8).max(8));
-            let py = (pt.y + sc(4)).clamp(8, (sh - pop_h - 48).max(8));
+            let (px, py) = clamp_popup_pos(pt, pop_w, pop_h, dpi);
             SetWindowPos(
                 self.ext_ui_hwnd,
                 std::ptr::null_mut(),
@@ -320,6 +406,11 @@ impl WebViewManager {
         let Ok(wv) = (unsafe { ctrl.CoreWebView2() }) else {
             return Some("CoreWebView2 error in extension window".into());
         };
+        if let Some(orig) = extension_origin_of(url) {
+            if let Ok(mut g) = self.ext_ui_origin.lock() {
+                *g = orig;
+            }
+        }
         unsafe {
             if !self.ext_ui_hwnd.is_null() {
                 let mut rc: SYS_RECT = std::mem::zeroed();
@@ -336,8 +427,55 @@ impl WebViewManager {
             }
 
             let mut tok = 0i64;
+            let origin_nav = self.ext_ui_origin.clone();
+            let _ = wv.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut p = PWSTR::null();
+                        if args.Uri(&mut p).is_ok() {
+                            let target = take_pwstr(p);
+                            let allowed = origin_nav
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if !is_allowed_ext_popup_nav(&target, &allowed) {
+                                let _ = args.SetCancel(true);
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            let _ = wv.add_PermissionRequested(
+                &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut kind = Default::default();
+                        if args.PermissionKind(&mut kind).is_ok()
+                            && matches!(
+                                kind,
+                                COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                                    | COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS
+                                    | COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
+                                    | COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS
+                                    | COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES
+                                    | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+                                    | COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT
+                            )
+                        {
+                            let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
             let tx_nw = self.tx.clone();
             let opts_nw = self.ext_ui_is_options.clone();
+            let origin_nw = self.ext_ui_origin.clone();
             let _ = wv.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                     if let Some(args) = args {
@@ -345,7 +483,14 @@ impl WebViewManager {
                         if args.Uri(&mut p).is_ok() {
                             let u = take_pwstr(p);
                             let _ = args.SetHandled(true);
-                            if u.starts_with("chrome-extension://") {
+                            let allowed = origin_nw
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if u.to_ascii_lowercase().starts_with("chrome-extension://")
+                                && is_allowed_ext_popup_nav(&u, &allowed)
+                            {
                                 opts_nw.store(true, Ordering::Relaxed);
                                 if let Some(s) = sender {
                                     let hu = HSTRING::from(u.as_str());
@@ -353,7 +498,7 @@ impl WebViewManager {
                                 }
                                 let _ = tx_nw.send(WvEvent::ExtUiResize { w: 780, h: 620 });
                             } else if (u.starts_with("http://") || u.starts_with("https://"))
-                                && crate::security::is_safe_webview_nav(&u, true)
+                                && security::is_safe_webview_nav(&u, true)
                             {
                                 let _ = tx_nw.send(WvEvent::NewTab(u));
                             }
@@ -364,11 +509,39 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            let hwnd_close = self.ext_ui_hwnd as isize;
+            let hwnd_close = self.ext_ui_hwnd_atomic.clone();
             let _ = wv.add_WindowCloseRequested(
                 &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                    if hwnd_close != 0 {
-                        ShowWindow(hwnd_close as SYS_HWND, SW_HIDE);
+                    let h = hwnd_close.load(Ordering::Acquire) as SYS_HWND;
+                    if !h.is_null() && IsWindow(h) != 0 {
+                        ShowWindow(h, SW_HIDE);
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            let hwnd_esc = self.ext_ui_hwnd_atomic.clone();
+            let opts_esc = self.ext_ui_is_options.clone();
+            let _ = ctrl.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    if opts_esc.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if let Some(args) = args {
+                        let mut kind = Default::default();
+                        let mut vk = 0u32;
+                        if args.KeyEventKind(&mut kind).is_ok()
+                            && kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                            && args.VirtualKey(&mut vk).is_ok()
+                            && vk == 0x1B
+                        {
+                            let h = hwnd_esc.load(Ordering::Acquire) as SYS_HWND;
+                            if !h.is_null() && IsWindow(h) != 0 {
+                                let _ = args.SetHandled(true);
+                                ShowWindow(h, SW_HIDE);
+                            }
+                        }
                     }
                     Ok(())
                 })),
@@ -376,7 +549,8 @@ impl WebViewManager {
             );
 
             let tx_msg = self.tx.clone();
-            let hwnd_msg = self.ext_ui_hwnd as isize;
+            let hwnd_msg = self.ext_ui_hwnd_atomic.clone();
+            let origin_msg = self.ext_ui_origin.clone();
             let _ = wv.add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                     let src = sender
@@ -386,7 +560,14 @@ impl WebViewManager {
                         })
                         .unwrap_or_default()
                         .to_ascii_lowercase();
-                    if !(src.starts_with("chrome-extension://") || src.starts_with("extension://")) {
+                    let allowed = origin_msg
+                        .lock()
+                        .ok()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if !(src.starts_with("chrome-extension://") || src.starts_with("extension://"))
+                        || (!allowed.is_empty() && !src.starts_with(&allowed))
+                    {
                         return Ok(());
                     }
                     if let Some(args) = args {
@@ -395,8 +576,11 @@ impl WebViewManager {
                             let msg = take_pwstr(p);
                             if msg == "lumen_ext_reload_active" {
                                 let _ = tx_msg.send(WvEvent::ExtReloadActive);
-                            } else if msg == "lumen_ext_close" && hwnd_msg != 0 {
-                                ShowWindow(hwnd_msg as SYS_HWND, SW_HIDE);
+                            } else if msg == "lumen_ext_close" {
+                                let h = hwnd_msg.load(Ordering::Acquire) as SYS_HWND;
+                                if !h.is_null() && IsWindow(h) != 0 {
+                                    ShowWindow(h, SW_HIDE);
+                                }
                             } else if let Some(sz) = msg.strip_prefix("lumen_ext_resize:") {
                                 if let Some((ws, hs)) = sz.split_once('x') {
                                     if let (Ok(w), Ok(h)) =
@@ -452,6 +636,10 @@ impl WebViewManager {
     }
 
     pub fn close_ext_ui(&mut self) {
+        self.ext_ui_hwnd_atomic.store(0, Ordering::Release);
+        if let Ok(mut g) = self.ext_ui_origin.lock() {
+            g.clear();
+        }
         if let Some(ctrl) = self.ext_ui_ctrl.take() {
             unsafe {
                 let _ = ctrl.Close();
@@ -464,5 +652,22 @@ impl WebViewManager {
             }
             self.ext_ui_hwnd = std::ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ext_origin_isolation_checks() {
+        let orig = extension_origin_of("chrome-extension://abcdefghijklmnop/popup.html?x=1").unwrap();
+        assert_eq!(orig, "chrome-extension://abcdefghijklmnop/");
+        assert!(is_allowed_ext_popup_nav("chrome-extension://abcdefghijklmnop/options.html", &orig));
+        assert!(!is_allowed_ext_popup_nav("chrome-extension://otherext/popup.html", &orig));
+        assert!(!is_allowed_ext_popup_nav("file:///C:/Windows/win.ini", &orig));
+        assert!(!is_allowed_ext_popup_nav("http://127.0.0.1:8080/", &orig));
+        assert!(is_allowed_ext_popup_nav("about:blank", &orig));
+        assert!(is_allowed_ext_popup_nav("https://example.com/", &orig));
     }
 }

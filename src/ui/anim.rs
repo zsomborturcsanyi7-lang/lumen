@@ -111,6 +111,11 @@ pub fn ease_out_quint(t: f32) -> f32 {
     1.0 - u * u * u * u * u
 }
 
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
 pub struct AnimState {
     pub hover_raw: f32,
     pub hover_t: f32,
@@ -118,6 +123,10 @@ pub struct AnimState {
     pub prev_hover_t: f32,
     pub popup_raw: f32,
     pub popup_t: f32,
+    pub palette_raw: f32,
+    pub palette_t: f32,
+    pub shield_raw: f32,
+    pub shield_t: f32,
     pub focus_t: f32,
     pub tab_pill_x: Spring,
     pub tab_pill_w: Spring,
@@ -139,12 +148,16 @@ impl AnimState {
             prev_hover_t: 0.0,
             popup_raw: 1.0,
             popup_t: 1.0,
+            palette_raw: 1.0,
+            palette_t: 1.0,
+            shield_raw: 1.0,
+            shield_t: 1.0,
             focus_t: 0.0,
             tab_pill_x: Spring::new(0.0),
             tab_pill_w: Spring::new(0.0),
             menu_row_y: Spring::new(-1.0),
             onboard_slide: Spring::new(0.0),
-            toast_t: 0.0,
+            toast_t: 1.0,
             spinner_deg: 0.0,
             spinner_phase: 0.0,
             last_frame: Instant::now(),
@@ -174,6 +187,68 @@ impl AnimState {
         self.popup_t = 0.0;
         self.menu_row_y.initialized = false;
         self.last_frame = Instant::now();
+    }
+
+    pub fn on_palette_open(&mut self) {
+        self.palette_raw = 0.0;
+        self.palette_t = 0.0;
+        self.last_frame = Instant::now();
+    }
+
+    pub fn on_shield_open(&mut self) {
+        self.shield_raw = 0.0;
+        self.shield_t = 0.0;
+        self.last_frame = Instant::now();
+    }
+
+    pub fn on_toast_push(&mut self) {
+        self.toast_t = 0.0;
+        self.last_frame = Instant::now();
+    }
+
+    /// Returns `true` only when a visible animation or loading spinner needs 60-120 FPS ticks.
+    /// When `false`, the app should stay on a slow idle timer for ~0% idle CPU.
+    pub fn is_busy(&self, loading: bool, any_popup: bool, url_focused: bool, toast_active: bool) -> bool {
+        let focus_target = if url_focused { 1.0 } else { 0.0 };
+        loading
+            || self.hover_raw < 1.0
+            || self.prev_hover_t > 0.0
+            || (any_popup && self.popup_raw < 1.0)
+            || self.palette_raw < 1.0
+            || self.shield_raw < 1.0
+            || (self.focus_t - focus_target).abs() > 0.01
+            || (toast_active && self.toast_t < 1.0)
+            || (self.tab_pill_x.initialized && (self.tab_pill_x.target - self.tab_pill_x.pos).abs() >= 0.12)
+            || (self.tab_pill_w.initialized && (self.tab_pill_w.target - self.tab_pill_w.pos).abs() >= 0.12)
+            || (self.menu_row_y.initialized && (self.menu_row_y.target - self.menu_row_y.pos).abs() >= 0.12)
+            || (self.onboard_slide.initialized && (self.onboard_slide.target - self.onboard_slide.pos).abs() >= 0.12)
+    }
+
+    pub fn tick_overlays(&mut self, palette_open: bool, shield_open: bool, toast_active: bool, dt: f32) -> bool {
+        let mut active = false;
+        if palette_open && self.palette_raw < 1.0 {
+            self.palette_raw = (self.palette_raw + dt / 0.12).min(1.0);
+            self.palette_t = ease_out_quint(self.palette_raw);
+            active = true;
+        } else if !palette_open {
+            self.palette_raw = 1.0;
+            self.palette_t = 1.0;
+        }
+        if shield_open && self.shield_raw < 1.0 {
+            self.shield_raw = (self.shield_raw + dt / 0.12).min(1.0);
+            self.shield_t = ease_out_quint(self.shield_raw);
+            active = true;
+        } else if !shield_open {
+            self.shield_raw = 1.0;
+            self.shield_t = 1.0;
+        }
+        if toast_active && self.toast_t < 1.0 {
+            self.toast_t = (self.toast_t + dt / 0.16).min(1.0);
+            active = true;
+        } else if !toast_active {
+            self.toast_t = 1.0;
+        }
+        active
     }
 
     /// Advances all active springs/curves using exact wall-clock delta `dt`
@@ -303,5 +378,20 @@ mod tests {
         assert_eq!(ease_out_quint(0.0), 0.0);
         assert_eq!(ease_out_quint(1.0), 1.0);
         assert!(ease_out_quint(0.5) > 0.9);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > ease_out_cubic(0.25));
+    }
+
+    #[test]
+    fn idle_anim_state_is_not_busy() {
+        let mut a = AnimState::new();
+        assert!(!a.is_busy(false, false, false, false));
+        a.on_palette_open();
+        assert!(a.is_busy(false, true, false, false));
+        for _ in 0..30 {
+            a.tick_overlays(true, false, false, 0.016);
+        }
+        assert!(!a.is_busy(false, true, false, false));
     }
 }

@@ -5,12 +5,18 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, HALFTONE, HBITMAP, HDC,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+
+const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 4096;
+const MAX_IMAGE_PIXELS: u64 = 12_000_000;
+const MAX_RAW_FALLBACK_PIXELS: i64 = 1920 * 1080;
 
 #[repr(C)]
 struct GdiplusStartupInput {
@@ -132,8 +138,16 @@ impl Drop for DecodedImage {
     }
 }
 
+fn is_allowed_dimensions(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_IMAGE_DIM
+        && h <= MAX_IMAGE_DIM
+        && (w as u64).saturating_mul(h as u64) <= MAX_IMAGE_PIXELS
+}
+
 /// Decodes an in-memory image (PNG/JPEG/GIF/BMP/TIFF/ICO) into an `HBITMAP`
-/// capped at `max_w x max_h` to bound RAM usage on oversized assets.
+/// capped at `max_w x max_h` and strict pixel limits to prevent RAM DoS.
 /// `bg_argb`: background fill color for transparent PNGs (`0xFFRRGGBB`).
 pub fn decode_to_bitmap(
     bytes: &[u8],
@@ -141,7 +155,7 @@ pub fn decode_to_bitmap(
     max_h: i32,
     bg_argb: u32,
 ) -> Option<DecodedImage> {
-    if bytes.len() < 16 {
+    if bytes.len() < 16 || bytes.len() > MAX_INPUT_BYTES || max_w <= 0 || max_h <= 0 {
         return None;
     }
     let api = api()?;
@@ -152,14 +166,16 @@ pub fn decode_to_bitmap(
         }
         let ptr = GlobalLock(hglob) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hglob);
             return None;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
         GlobalUnlock(hglob);
 
         let mut stream: *mut c_void = std::ptr::null_mut();
-        // fDeleteOnRelease = 1 -> COM stream owns and frees the HGLOBAL
+        // fDeleteOnRelease = 1 -> COM stream owns the HGLOBAL only on success.
         if (api.create_stream)(hglob, 1, &mut stream) != 0 || stream.is_null() {
+            let _ = GlobalFree(hglob);
             return None;
         }
 
@@ -174,7 +190,7 @@ pub fn decode_to_bitmap(
         let mut h: u32 = 0;
         (api.get_width)(gp_bmp, &mut w);
         (api.get_height)(gp_bmp, &mut h);
-        if w == 0 || h == 0 || w > 12000 || h > 12000 {
+        if !is_allowed_dimensions(w, h) {
             (api.dispose_image)(gp_bmp);
             return None;
         }
@@ -187,7 +203,6 @@ pub fn decode_to_bitmap(
         }
 
         let (sw, sh) = (w as i32, h as i32);
-        // Proportional downscale when larger than target bounds
         let mut dw = sw;
         let mut dh = sh;
         if dw > max_w {
@@ -222,6 +237,10 @@ pub fn decode_to_bitmap(
             }
             if !small.is_null() {
                 DeleteObject(small as *mut c_void);
+            }
+            if (sw as i64) * (sh as i64) > MAX_RAW_FALLBACK_PIXELS {
+                DeleteObject(raw_hbmp as *mut c_void);
+                return None;
             }
             return Some(DecodedImage {
                 hbitmap: raw_hbmp,
@@ -279,5 +298,22 @@ pub unsafe fn draw_bitmap(hdc: HDC, img: &DecodedImage, x: i32, y: i32, draw_w: 
         }
         SelectObject(mem_dc, old);
         DeleteDC(mem_dc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimension_and_input_caps_enforced() {
+        assert!(is_allowed_dimensions(1920, 1080));
+        assert!(is_allowed_dimensions(4096, 2048));
+        assert!(!is_allowed_dimensions(0, 100));
+        assert!(!is_allowed_dimensions(4097, 100));
+        assert!(!is_allowed_dimensions(4096, 4096)); // 16.7M > 12M cap
+        assert!(decode_to_bitmap(&[], 100, 100, 0xFF000000).is_none());
+        assert!(decode_to_bitmap(&[0u8; 32], 0, 100, 0xFF000000).is_none());
+        assert!(decode_to_bitmap(&[0u8; 32], 100, -1, 0xFF000000).is_none());
     }
 }

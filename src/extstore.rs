@@ -1,5 +1,5 @@
 //! One-click Chrome Web Store (CRX3/CRX2) & Firefox Add-ons (AMO API + XPI)
-//! extension downloader with Zip-Slip-safe unpacking.
+//! extension downloader with Zip-Slip-safe, CRC-32-verified, symlink-rejecting unpacking.
 //! Zero external ZIP crates — pure-Rust ZIP parser + `miniz_oxide` DEFLATE.
 
 use std::path::{Path, PathBuf};
@@ -7,6 +7,42 @@ use std::path::{Path, PathBuf};
 use crate::json::{Json, app_dir, parse_json};
 use crate::net;
 use crate::store;
+
+const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TOTAL_UNCOMP: usize = 48 * 1024 * 1024;
+const MAX_ENTRY_UNCOMP: usize = 20 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 2500;
+
+/// Compile-time IEEE 802.3 / ISO 3309 CRC-32 lookup table (polynomial 0xEDB88320).
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            j += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Computes IEEE CRC-32 checksum in pure Rust with zero heap allocations.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ b as u32) & 0xFF) as usize;
+        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+    }
+    !crc
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreKind {
@@ -150,13 +186,17 @@ pub fn detect_store_target(input: &str) -> Option<(StoreKind, String)> {
     None
 }
 
+#[inline]
 fn u16_le(b: &[u8], off: usize) -> Option<u16> {
-    let s = b.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let s = b.get(off..end)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
+#[inline]
 fn u32_le(b: &[u8], off: usize) -> Option<u32> {
-    let s = b.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let s = b.get(off..end)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
@@ -197,6 +237,9 @@ fn is_safe_rel_zip_path(name: &str) -> bool {
         || name.contains(':')
         || name.contains('\0')
         || name.len() > 240
+        || name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
     {
         return false;
     }
@@ -219,14 +262,216 @@ fn is_safe_rel_zip_path(name: &str) -> bool {
     true
 }
 
+fn extract_zip_entries(zip: &[u8], dest_dir: &Path) -> Result<usize, String> {
+    if zip.len() < 22 {
+        return Err("ZIP file too short".into());
+    }
+    let min_off = zip.len().saturating_sub(65_560);
+    let eocd = (min_off..=zip.len() - 22)
+        .rev()
+        .find(|&i| zip.get(i..i + 4) == Some(b"PK\x05\x06"))
+        .ok_or_else(|| "missing ZIP central directory".to_string())?;
+
+    let disk_no = u16_le(zip, eocd + 4).ok_or_else(|| "EOCD error".to_string())?;
+    let cd_disk = u16_le(zip, eocd + 6).ok_or_else(|| "EOCD error".to_string())?;
+    if disk_no != 0 || cd_disk != 0 {
+        return Err("multi-disk ZIP archives are rejected".into());
+    }
+    let cd_count = u16_le(zip, eocd + 10).ok_or_else(|| "EOCD error".to_string())? as usize;
+    let cd_size = u32_le(zip, eocd + 12).ok_or_else(|| "EOCD size error".to_string())? as usize;
+    let cd_offset = u32_le(zip, eocd + 16).ok_or_else(|| "EOCD offset".to_string())? as usize;
+    if cd_count > MAX_ZIP_ENTRIES
+        || cd_offset.checked_add(cd_size).is_none_or(|end| end > zip.len())
+        || cd_offset > eocd
+    {
+        return Err("too many files or invalid ZIP offset".into());
+    }
+
+    let mut pos = cd_offset;
+    let mut files_written = 0usize;
+    let mut total_uncomp = 0usize;
+
+    for _ in 0..cd_count {
+        let sig_end = pos.checked_add(4).ok_or_else(|| "ZIP offset overflow".to_string())?;
+        if zip.get(pos..sig_end) != Some(b"PK\x01\x02") {
+            return Err("invalid Central Directory record".into());
+        }
+        let cd_flags = u16_le(zip, pos.checked_add(8).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())?;
+        let method = u16_le(zip, pos.checked_add(10).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())?;
+        let cd_crc = u32_le(zip, pos.checked_add(16).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())?;
+        let comp_size = u32_le(zip, pos.checked_add(20).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+        let uncomp_size = u32_le(zip, pos.checked_add(24).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+        let name_len = u16_le(zip, pos.checked_add(28).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+        let extra_len = u16_le(zip, pos.checked_add(30).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+        let comment_len = u16_le(zip, pos.checked_add(32).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+        let external_attr =
+            u32_le(zip, pos.checked_add(38).ok_or_else(|| "CD overflow".to_string())?)
+                .ok_or_else(|| "CD error".to_string())?;
+        let lh_off = u32_le(zip, pos.checked_add(42).ok_or_else(|| "CD overflow".to_string())?)
+            .ok_or_else(|| "CD error".to_string())? as usize;
+
+        if (cd_flags & 0x0001) != 0 {
+            return Err("encrypted ZIP entries are rejected".into());
+        }
+
+        // Reject Unix symlinks (S_IFLNK = 0o120000) and special files (FIFO/char/block/socket).
+        let unix_mode = external_attr >> 16;
+        let ftype = unix_mode & 0o170000;
+        if ftype == 0o120000 {
+            return Err("Unix symlink entry rejected".into());
+        }
+        if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
+            return Err("special Unix file entry rejected".into());
+        }
+
+        let name_start = pos.checked_add(46).ok_or_else(|| "CD overflow".to_string())?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "CD filename overflow".to_string())?;
+        let name_bytes = zip
+            .get(name_start..name_end)
+            .ok_or_else(|| "truncated filename".to_string())?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "invalid UTF-8 ZIP filename".to_string())?;
+        pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "CD record overflow".to_string())?;
+
+        if name.ends_with('/') || name.ends_with('\\') {
+            continue;
+        }
+        if !is_safe_rel_zip_path(name) {
+            return Err(format!("unsafe path rejected (Zip-Slip): {name}"));
+        }
+        if uncomp_size > MAX_ENTRY_UNCOMP
+            || total_uncomp
+                .checked_add(uncomp_size)
+                .is_none_or(|t| t > MAX_TOTAL_UNCOMP)
+        {
+            return Err("unpacked extension too large (> 48 MB)".into());
+        }
+        if method == 8 && uncomp_size > comp_size.saturating_mul(128).max(262_144) {
+            return Err(format!("compression ratio bomb rejected: {name}"));
+        }
+
+        let lh_sig_end = lh_off
+            .checked_add(4)
+            .ok_or_else(|| "local header offset overflow".to_string())?;
+        if zip.get(lh_off..lh_sig_end) != Some(b"PK\x03\x04") {
+            return Err(format!("invalid local header: {name}"));
+        }
+        let lh_flags = u16_le(zip, lh_off.checked_add(6).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())?;
+        let lh_method = u16_le(zip, lh_off.checked_add(8).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())?;
+        let lh_crc = u32_le(zip, lh_off.checked_add(14).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())?;
+        let lh_comp = u32_le(zip, lh_off.checked_add(18).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())? as usize;
+        let lh_uncomp = u32_le(zip, lh_off.checked_add(22).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())? as usize;
+        let lf_name = u16_le(zip, lh_off.checked_add(26).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())? as usize;
+        let lf_extra = u16_le(zip, lh_off.checked_add(28).ok_or_else(|| "LH overflow".to_string())?)
+            .ok_or_else(|| "LH error".to_string())? as usize;
+
+        if lh_method != method {
+            return Err(format!("mismatched local/central compression method: {name}"));
+        }
+        let has_data_desc = (lh_flags & 0x0008) != 0;
+        if !has_data_desc && (lh_crc != cd_crc || lh_comp != comp_size || lh_uncomp != uncomp_size) {
+            return Err(format!("mismatched local/central metadata: {name}"));
+        }
+
+        let lh_name_start = lh_off
+            .checked_add(30)
+            .ok_or_else(|| "LH name overflow".to_string())?;
+        let lh_name_end = lh_name_start
+            .checked_add(lf_name)
+            .ok_or_else(|| "LH name end overflow".to_string())?;
+        let lh_name_bytes = zip
+            .get(lh_name_start..lh_name_end)
+            .ok_or_else(|| format!("truncated local filename: {name}"))?;
+        if lh_name_bytes != name_bytes {
+            return Err(format!("local header filename mismatch: {name}"));
+        }
+
+        let data_start = lh_name_end
+            .checked_add(lf_extra)
+            .ok_or_else(|| "LH data offset overflow".to_string())?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .ok_or_else(|| "LH data end overflow".to_string())?;
+        let comp_slice = zip
+            .get(data_start..data_end)
+            .ok_or_else(|| format!("truncated entry body: {name}"))?;
+
+        let plain: Vec<u8> = match method {
+            0 => comp_slice.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(comp_slice, uncomp_size)
+                .map_err(|e| format!("DEFLATE error ({name}): {e:?}"))?,
+            other => {
+                return Err(format!("unsupported ZIP compression ({other}): {name}"));
+            }
+        };
+        if plain.len() != uncomp_size {
+            return Err(format!("mismatched uncompressed entry size: {name}"));
+        }
+        let actual_crc = crc32(&plain);
+        if actual_crc != cd_crc {
+            return Err(format!(
+                "CRC-32 mismatch ({name}): expected {cd_crc:#010x}, got {actual_crc:#010x}"
+            ));
+        }
+
+        total_uncomp = total_uncomp
+            .checked_add(plain.len())
+            .ok_or_else(|| "total size overflow".to_string())?;
+        if total_uncomp > MAX_TOTAL_UNCOMP {
+            return Err("unpacked archive exceeds size limit".into());
+        }
+
+        let mut target = dest_dir.to_path_buf();
+        for seg in name.replace('\\', "/").split('/') {
+            if !seg.is_empty() {
+                target.push(seg);
+            }
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir error ({name}): {e}"))?;
+        }
+        std::fs::write(&target, &plain).map_err(|e| format!("write error ({name}): {e}"))?;
+        files_written += 1;
+    }
+
+    if !dest_dir.join("manifest.json").is_file() {
+        return Err("missing manifest.json inside unpacked extension".into());
+    }
+    Ok(files_written)
+}
+
 /// Unpacks a Chrome CRX2/CRX3 or Firefox XPI/ZIP archive into `dest_dir`.
-/// Enforces strict Zip-Slip and size/entry-count DoS limits (`manifest.json` required).
+/// Enforces strict Zip-Slip, symlink, CRC-32, LH/CD agreement, overflow, and size/count DoS limits.
+/// Always removes partial `dest_dir` contents if extraction fails.
 pub fn extract_crx_or_zip(data: &[u8], dest_dir: &Path) -> Result<usize, String> {
     let zip_start = if data.starts_with(b"Cr24") {
         let ver = u32_le(data, 4).ok_or_else(|| "truncated CRX header".to_string())?;
         if ver == 3 {
-            let hdr_len = u32_le(data, 8).ok_or_else(|| "truncated CRX3 header".to_string())? as usize;
-            12usize.checked_add(hdr_len).ok_or_else(|| "overflowing CRX3".to_string())?
+            let hdr_len =
+                u32_le(data, 8).ok_or_else(|| "truncated CRX3 header".to_string())? as usize;
+            12usize
+                .checked_add(hdr_len)
+                .ok_or_else(|| "overflowing CRX3".to_string())?
         } else if ver == 2 {
             let pub_len = u32_le(data, 8).ok_or_else(|| "truncated CRX2".to_string())? as usize;
             let sig_len = u32_le(data, 12).ok_or_else(|| "truncated CRX2".to_string())? as usize;
@@ -243,135 +488,58 @@ pub fn extract_crx_or_zip(data: &[u8], dest_dir: &Path) -> Result<usize, String>
         return Err("invalid CRX/ZIP signature".into());
     };
 
-    let zip = data.get(zip_start..).ok_or_else(|| "truncated ZIP data".to_string())?;
-    if zip.len() < 22 {
-        return Err("ZIP file too short".into());
-    }
-
-    // Search backwards for End of Central Directory (PK\x05\x06)
-    let min_off = zip.len().saturating_sub(65_560);
-    let eocd = (min_off..=zip.len() - 22)
-        .rev()
-        .find(|&i| &zip[i..i + 4] == b"PK\x05\x06")
-        .ok_or_else(|| "missing ZIP central directory".to_string())?;
-
-    let cd_count = u16_le(zip, eocd + 10).ok_or_else(|| "EOCD error".to_string())? as usize;
-    let cd_offset = u32_le(zip, eocd + 16).ok_or_else(|| "EOCD offset".to_string())? as usize;
-    if cd_count > 2500 || cd_offset >= zip.len() {
-        return Err("too many files or invalid ZIP offset".into());
-    }
+    let zip = data
+        .get(zip_start..)
+        .ok_or_else(|| "truncated ZIP data".to_string())?;
 
     let _ = std::fs::remove_dir_all(dest_dir);
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("target dir error: {e}"))?;
 
-    let mut pos = cd_offset;
-    let mut files_written = 0usize;
-    let mut total_uncomp = 0usize;
-    const MAX_TOTAL: usize = 48 * 1024 * 1024;
-
-    for _ in 0..cd_count {
-        if zip.get(pos..pos + 4) != Some(b"PK\x01\x02") {
-            return Err("invalid Central Directory record".into());
-        }
-        let method = u16_le(zip, pos + 10).ok_or_else(|| "CD error".to_string())?;
-        let comp_size = u32_le(zip, pos + 20).ok_or_else(|| "CD error".to_string())? as usize;
-        let uncomp_size = u32_le(zip, pos + 24).ok_or_else(|| "CD error".to_string())? as usize;
-        let name_len = u16_le(zip, pos + 28).ok_or_else(|| "CD error".to_string())? as usize;
-        let extra_len = u16_le(zip, pos + 30).ok_or_else(|| "CD error".to_string())? as usize;
-        let comment_len = u16_le(zip, pos + 32).ok_or_else(|| "CD error".to_string())? as usize;
-        let lh_off = u32_le(zip, pos + 42).ok_or_else(|| "CD error".to_string())? as usize;
-
-        let name_bytes = zip
-            .get(pos + 46..pos + 46 + name_len)
-            .ok_or_else(|| "truncated filename".to_string())?;
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
-        pos = pos + 46 + name_len + extra_len + comment_len;
-
-        if name.ends_with('/') || name.ends_with('\\') {
-            continue;
-        }
-        if !is_safe_rel_zip_path(&name) {
+    match extract_zip_entries(zip, dest_dir) {
+        Ok(cnt) => Ok(cnt),
+        Err(e) => {
             let _ = std::fs::remove_dir_all(dest_dir);
-            return Err(format!("unsafe path rejected (Zip-Slip): {name}"));
+            Err(e)
         }
-        if uncomp_size > 20 * 1024 * 1024 || total_uncomp + uncomp_size > MAX_TOTAL {
-            let _ = std::fs::remove_dir_all(dest_dir);
-            return Err("unpacked extension too large (> 48 MB)".into());
-        }
-        if method == 8 && uncomp_size > comp_size.saturating_mul(128).max(262_144) {
-            let _ = std::fs::remove_dir_all(dest_dir);
-            return Err(format!("compression ratio bomb rejected: {name}"));
-        }
-
-        if zip.get(lh_off..lh_off + 4) != Some(b"PK\x03\x04") {
-            return Err(format!("invalid local header: {name}"));
-        }
-        let lf_name = u16_le(zip, lh_off + 26).ok_or_else(|| "LH error".to_string())? as usize;
-        let lf_extra = u16_le(zip, lh_off + 28).ok_or_else(|| "LH error".to_string())? as usize;
-        let data_start = lh_off + 30 + lf_name + lf_extra;
-        let comp_slice = zip
-            .get(data_start..data_start + comp_size)
-            .ok_or_else(|| format!("truncated entry body: {name}"))?;
-
-        let plain: Vec<u8> = match method {
-            0 => comp_slice.to_vec(),
-            8 => miniz_oxide::inflate::decompress_to_vec(comp_slice)
-                .map_err(|e| format!("DEFLATE error ({name}): {e:?}"))?,
-            other => {
-                let _ = std::fs::remove_dir_all(dest_dir);
-                return Err(format!("unsupported ZIP compression ({other}): {name}"));
-            }
-        };
-        if plain.len() != uncomp_size {
-            let _ = std::fs::remove_dir_all(dest_dir);
-            return Err(format!("mismatched uncompressed entry size: {name}"));
-        }
-
-        total_uncomp += plain.len();
-        if total_uncomp > MAX_TOTAL {
-            let _ = std::fs::remove_dir_all(dest_dir);
-            return Err("unpacked archive exceeds size limit".into());
-        }
-
-        let mut target = dest_dir.to_path_buf();
-        for seg in name.replace('\\', "/").split('/') {
-            if !seg.is_empty() {
-                target.push(seg);
-            }
-        }
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&target, &plain).map_err(|e| format!("write error ({name}): {e}"))?;
-        files_written += 1;
     }
+}
 
-    if !dest_dir.join("manifest.json").is_file() {
-        let _ = std::fs::remove_dir_all(dest_dir);
-        return Err("missing manifest.json inside unpacked extension".into());
+fn read_text_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
     }
-    Ok(files_written)
+    std::fs::read_to_string(path).ok()
 }
 
 pub fn read_manifest_name(ext_dir: &Path, fallback: &str) -> String {
-    let Ok(raw) = std::fs::read_to_string(ext_dir.join("manifest.json")) else {
+    let Some(raw) = read_text_capped(&ext_dir.join("manifest.json"), MAX_MANIFEST_BYTES) else {
         return fallback.to_string();
     };
     let Ok(j) = parse_json(&raw) else {
         return fallback.to_string();
     };
     let raw_name = j.get("name").and_then(Json::as_str).unwrap_or(fallback);
-    if let Some(inner) = raw_name.strip_prefix("__MSG_").and_then(|s| s.strip_suffix("__")) {
-        for lang in ["en", "en_US", "en_GB"] {
-            let p = ext_dir.join("_locales").join(lang).join("messages.json");
-            if let Ok(mraw) = std::fs::read_to_string(&p) {
-                if let Ok(mj) = parse_json(&mraw) {
-                    if let Some(msg) = mj
-                        .get(inner)
-                        .and_then(|v| v.get("message"))
-                        .and_then(Json::as_str)
-                    {
-                        return msg.to_string();
+    if let Some(inner) = raw_name
+        .strip_prefix("__MSG_")
+        .and_then(|s| s.strip_suffix("__"))
+    {
+        if !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            for lang in ["en", "en_US", "en_GB"] {
+                let p = ext_dir.join("_locales").join(lang).join("messages.json");
+                if let Some(mraw) = read_text_capped(&p, MAX_MANIFEST_BYTES) {
+                    if let Ok(mj) = parse_json(&mraw) {
+                        if let Some(msg) = mj
+                            .get(inner)
+                            .and_then(|v| v.get("message"))
+                            .and_then(Json::as_str)
+                        {
+                            return msg.to_string();
+                        }
                     }
                 }
             }
@@ -387,17 +555,33 @@ pub struct ExtUiInfo {
 }
 
 fn clean_rel_ui_path(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim().trim_start_matches("./").trim_start_matches('/');
-    if s.is_empty() || s.contains("..") || s.contains('\\') {
-        None
-    } else {
-        Some(s.to_string())
+    let trimmed = raw?.trim();
+    if trimmed.contains("://") || trimmed.starts_with("//") || trimmed.contains(':') {
+        return None;
     }
+    let s = trimmed.trim_start_matches("./").trim_start_matches('/');
+    if s.is_empty()
+        || s.contains("..")
+        || s.contains('\\')
+        || s.contains('\0')
+        || s.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    for seg in s.split('/') {
+        if seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return None;
+        }
+        if !seg.is_empty() && is_windows_reserved_stem(seg) {
+            return None;
+        }
+    }
+    Some(s.to_string())
 }
 
 /// Reads `default_popup` and `options_ui.page` / `options_page` relative paths from `manifest.json`.
 pub fn read_manifest_ui(ext_dir: &Path) -> ExtUiInfo {
-    let Ok(raw) = std::fs::read_to_string(ext_dir.join("manifest.json")) else {
+    let Some(raw) = read_text_capped(&ext_dir.join("manifest.json"), MAX_MANIFEST_BYTES) else {
         return ExtUiInfo::default();
     };
     let Ok(j) = parse_json(&raw) else {
@@ -586,14 +770,18 @@ pub fn search_firefox_addons(query: &str) -> Result<Vec<AmoHit>, String> {
 
     let mut out = Vec::new();
     for item in results {
-        let slug = item.get("slug").and_then(Json::as_str).unwrap_or("").to_string();
+        let slug = item
+            .get("slug")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
         if slug.is_empty() {
             continue;
         }
         let name = pick_localized_str(item.get("name")).unwrap_or_else(|| slug.clone());
         let summary = pick_localized_str(item.get("summary")).unwrap_or_default();
         let users = match item.get("average_daily_users") {
-            Some(Json::Num(n)) => *n as u64,
+            Some(Json::Num(n)) if n.is_finite() && *n >= 0.0 => *n as u64,
             _ => 0,
         };
         let xpi_url = item
@@ -635,6 +823,9 @@ pub fn install_from_firefox(slug_or_url: &str) -> Result<(String, PathBuf), Stri
         .and_then(Json::as_str)
         .ok_or_else(|| "no downloadable XPI file for this add-on".to_string())?
         .to_string();
+    if !is_trusted_extension_cdn(&xpi_url) {
+        return Err("untrusted XPI download host blocked".into());
+    }
     let api_name = pick_localized_str(root.get("name")).unwrap_or_else(|| slug.clone());
 
     let (dl_st, _final, bytes) = net::fetch_binary(&xpi_url, 25 * 1024 * 1024)?;
@@ -653,54 +844,63 @@ mod tests {
     use super::*;
     use miniz_oxide::deflate::compress_to_vec;
 
-    fn build_synthetic_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    struct ZipEntrySpec<'a> {
+        cd_name: &'a str,
+        lh_name: &'a str,
+        plain: &'a [u8],
+        use_deflate: bool,
+        crc_override: Option<u32>,
+        ext_attr: u32,
+    }
+
+    fn build_custom_zip(entries: &[ZipEntrySpec<'_>]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
-        for (name, plain, use_deflate) in entries {
+        for e in entries {
             let lh_off = out.len() as u32;
-            let (method, comp) = if *use_deflate {
-                (8u16, compress_to_vec(plain, 3))
+            let (method, comp) = if e.use_deflate {
+                (8u16, compress_to_vec(e.plain, 3))
             } else {
-                (0u16, plain.to_vec())
+                (0u16, e.plain.to_vec())
             };
-            let nb = name.as_bytes();
-            // Local file header
+            let crc = e.crc_override.unwrap_or_else(|| crc32(e.plain));
+            let lh_nb = e.lh_name.as_bytes();
+            let cd_nb = e.cd_name.as_bytes();
+
             out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&20u16.to_le_bytes()); // version
-            out.extend_from_slice(&0u16.to_le_bytes()); // flags
-            out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // time/date
-            out.extend_from_slice(&0u32.to_le_bytes()); // crc
-            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(nb);
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(e.plain.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(lh_nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(lh_nb);
             out.extend_from_slice(&comp);
 
-            // Central directory entry
             cd.extend_from_slice(b"PK\x01\x02");
-            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0314u16.to_le_bytes()); // made by Unix
             cd.extend_from_slice(&20u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&method.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
             cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(plain.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(e.plain.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(cd_nb.len() as u16).to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
-            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&e.ext_attr.to_le_bytes());
             cd.extend_from_slice(&lh_off.to_le_bytes());
-            cd.extend_from_slice(nb);
+            cd.extend_from_slice(cd_nb);
         }
         let cd_off = out.len() as u32;
         let cd_size = cd.len() as u32;
         out.extend_from_slice(&cd);
-        // EOCD
         out.extend_from_slice(b"PK\x05\x06");
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -712,10 +912,33 @@ mod tests {
         out
     }
 
+    fn build_synthetic_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let specs: Vec<_> = entries
+            .iter()
+            .map(|&(name, plain, use_deflate)| ZipEntrySpec {
+                cd_name: name,
+                lh_name: name,
+                plain,
+                use_deflate,
+                crc_override: None,
+                ext_attr: 0o100644u32 << 16,
+            })
+            .collect();
+        build_custom_zip(&specs)
+    }
+
+    #[test]
+    fn crc32_standard_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0x0000_0000);
+    }
+
     #[test]
     fn store_url_detection() {
         assert_eq!(
-            detect_store_target("https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh"),
+            detect_store_target(
+                "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh"
+            ),
             Some((StoreKind::Chrome, "ddkjiahejlhfcafbddmgiahcphecmpfh".into()))
         );
         assert_eq!(
@@ -723,16 +946,22 @@ mod tests {
             Some((StoreKind::Chrome, "mnjggcdmjocbbbhaepdhchncahnbgone".into()))
         );
         assert_eq!(
-            detect_store_target("https://addons.mozilla.org/en-US/firefox/addon/darkreader/?src=search"),
+            detect_store_target(
+                "https://addons.mozilla.org/en-US/firefox/addon/darkreader/?src=search"
+            ),
             Some((StoreKind::Firefox, "darkreader".into()))
         );
         assert_eq!(detect_store_target("adblock"), None);
     }
 
     #[test]
-    fn crx3_zip_unpack_and_zipslip() {
+    fn crx3_zip_unpack_and_security_rejections() {
         let zip = build_synthetic_zip(&[
-            ("manifest.json", br#"{"manifest_version":3,"name":"TestCRX","version":"1.0"}"#, true),
+            (
+                "manifest.json",
+                br#"{"manifest_version":3,"name":"TestCRX","version":"1.0"}"#,
+                true,
+            ),
             ("sub/content.js", b"console.log('ok');", false),
         ]);
         let mut crx3 = Vec::new();
@@ -750,23 +979,70 @@ mod tests {
         assert!(dir.join("sub").join("content.js").is_file());
         let _ = std::fs::remove_dir_all(&dir);
 
-        // Zip-Slip check: parent traversal must be rejected
+        // Zip-Slip check
         let evil = build_synthetic_zip(&[("../evil.txt", b"hack", false)]);
         let dir2 = std::env::temp_dir().join(format!("lumen_zipslip_test_{}", std::process::id()));
         let err = extract_crx_or_zip(&evil, &dir2).unwrap_err();
         assert!(err.contains("Zip-Slip"));
-        let _ = std::fs::remove_dir_all(&dir2);
+        assert!(!dir2.exists());
 
         // Windows reserved device name check
         let reserved = build_synthetic_zip(&[("CON.txt", b"x", false)]);
         let dir3 = std::env::temp_dir().join(format!("lumen_res_test_{}", std::process::id()));
         assert!(extract_crx_or_zip(&reserved, &dir3).is_err());
-        let _ = std::fs::remove_dir_all(&dir3);
+        assert!(!dir3.exists());
 
-        // Trusted CDN check
-        assert!(is_trusted_extension_cdn("https://addons.cdn.mozilla.net/files/x.xpi"));
-        assert!(!is_trusted_extension_cdn("http://addons.cdn.mozilla.net/files/x.xpi"));
-        assert!(!is_trusted_extension_cdn("https://evil.example/addon.crx"));
+        // Tampered CRC-32 rejected and partial dir cleaned
+        let bad_crc = build_custom_zip(&[ZipEntrySpec {
+            cd_name: "manifest.json",
+            lh_name: "manifest.json",
+            plain: b"{}",
+            use_deflate: false,
+            crc_override: Some(0xDEAD_BEEF),
+            ext_attr: 0o100644u32 << 16,
+        }]);
+        let dir4 = std::env::temp_dir().join(format!("lumen_crc_test_{}", std::process::id()));
+        let err_crc = extract_crx_or_zip(&bad_crc, &dir4).unwrap_err();
+        assert!(err_crc.contains("CRC-32"));
+        assert!(!dir4.exists());
+
+        // Unix symlink entry rejected
+        let symlink = build_custom_zip(&[ZipEntrySpec {
+            cd_name: "manifest.json",
+            lh_name: "manifest.json",
+            plain: b"/etc/passwd",
+            use_deflate: false,
+            crc_override: None,
+            ext_attr: 0o120777u32 << 16,
+        }]);
+        let dir5 = std::env::temp_dir().join(format!("lumen_sym_test_{}", std::process::id()));
+        let err_sym = extract_crx_or_zip(&symlink, &dir5).unwrap_err();
+        assert!(err_sym.contains("symlink"));
+        assert!(!dir5.exists());
+
+        // Local header vs central directory filename mismatch rejected
+        let mismatch = build_custom_zip(&[ZipEntrySpec {
+            cd_name: "manifest.json",
+            lh_name: "evil.js",
+            plain: b"{}",
+            use_deflate: false,
+            crc_override: None,
+            ext_attr: 0o100644u32 << 16,
+        }]);
+        let dir6 = std::env::temp_dir().join(format!("lumen_lhcd_test_{}", std::process::id()));
+        let err_mm = extract_crx_or_zip(&mismatch, &dir6).unwrap_err();
+        assert!(err_mm.contains("mismatch"));
+        assert!(!dir6.exists());
+
+        assert!(is_trusted_extension_cdn(
+            "https://addons.cdn.mozilla.net/files/x.xpi"
+        ));
+        assert!(!is_trusted_extension_cdn(
+            "http://addons.cdn.mozilla.net/files/x.xpi"
+        ));
+        assert!(!is_trusted_extension_cdn(
+            "https://evil.example/addon.crx"
+        ));
     }
 
     #[test]
@@ -798,6 +1074,8 @@ mod tests {
                 options: Some("opts.html".into()),
             }
         );
+        assert_eq!(clean_rel_ui_path(Some("C:popup.html")), None);
+        assert_eq!(clean_rel_ui_path(Some("CON.html")), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -5,7 +5,7 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use super::gfx::{
-    self, PointF, argb, draw_arc_aa, draw_embedded_emblem, draw_line_aa, draw_poly_aa,
+    PointF, argb, draw_arc_aa, draw_embedded_emblem, draw_line_aa, draw_poly_aa,
     draw_polyline_aa, fill_circle_aa, fill_poly_aa, gradient_round_rect_aa, round_rect_aa,
     stroke_circle_aa,
 };
@@ -53,6 +53,23 @@ pub enum Icon {
     Store,
     Bug,
     Palette,
+    Pin,
+    VolumeOff,
+    ShieldCheck,
+    ShieldAlert,
+    Command,
+    BookOpen,
+    Save,
+    Copy,
+    Trash,
+}
+
+/// Crisp anti-aliased status dot used on the Security Shield badge & pinned tabs.
+pub unsafe fn draw_status_dot(hdc: HDC, cx: f32, cy: f32, r: f32, clr: u32, ring_clr: u32) {
+    unsafe {
+        fill_circle_aa(hdc, cx, cy, r + 1.4, argb(255, ring_clr));
+        fill_circle_aa(hdc, cx, cy, r, argb(255, clr));
+    }
 }
 
 /// Built-in Lumen emblem: uses the crisp embedded Nano Banana glass emblem on Sapphire Blue,
@@ -275,8 +292,14 @@ pub unsafe fn draw_icon(hdc: HDC, icon: Icon, cx: i32, cy: i32, sz: i32, clr: u3
             Icon::Globe => {
                 let rr = r * 0.82;
                 stroke_circle_aa(hdc, fx, fy, rr, pw, c);
-                gfx::draw_arc_aa(hdc, fx, fy, rr * 0.52, 0.0, 360.0, pw * 0.88, c);
-                draw_line_aa(hdc, fx - rr, fy, fx + rr, fy, pw * 0.88, c);
+                let mut mer = [PointF { x: 0.0, y: 0.0 }; 17];
+                for (i, pt) in mer.iter_mut().enumerate() {
+                    let a = (i as f32 / 16.0) * std::f32::consts::TAU;
+                    pt.x = fx + rr * 0.44 * a.cos();
+                    pt.y = fy + rr * a.sin();
+                }
+                draw_polyline_aa(hdc, &mer, pw * 0.86, c);
+                draw_line_aa(hdc, fx - rr, fy, fx + rr, fy, pw * 0.86, c);
             }
             Icon::Bolt => {
                 let d = r * 0.86;
@@ -656,6 +679,178 @@ pub unsafe fn draw_icon(hdc: HDC, icon: Icon, cx: i32, cy: i32, sz: i32, clr: u3
                 fill_circle_aa(hdc, fx - rr * 0.36, fy - rr * 0.22, rr * 0.19, c);
                 fill_circle_aa(hdc, fx + rr * 0.10, fy - rr * 0.42, rr * 0.19, c);
                 fill_circle_aa(hdc, fx + rr * 0.44, fy - rr * 0.08, rr * 0.19, c);
+            }
+            Icon::Pin => {
+                let d = r * 0.78;
+                draw_line_aa(hdc, fx - d * 0.55, fy - d * 0.72, fx + d * 0.55, fy - d * 0.72, pw, c);
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.32, y: fy - d * 0.72 },
+                        PointF { x: fx - d * 0.52, y: fy + d * 0.10 },
+                        PointF { x: fx + d * 0.52, y: fy + d * 0.10 },
+                        PointF { x: fx + d * 0.32, y: fy - d * 0.72 },
+                    ],
+                    pw,
+                    c,
+                );
+                draw_line_aa(hdc, fx, fy + d * 0.10, fx, fy + d * 0.90, pw, c);
+            }
+            Icon::VolumeOff => {
+                let d = r * 0.74;
+                let pts = [
+                    PointF { x: fx - d * 0.88, y: fy - d * 0.34 },
+                    PointF { x: fx - d * 0.36, y: fy - d * 0.34 },
+                    PointF { x: fx + d * 0.10, y: fy - d * 0.80 },
+                    PointF { x: fx + d * 0.10, y: fy + d * 0.80 },
+                    PointF { x: fx - d * 0.36, y: fy + d * 0.34 },
+                    PointF { x: fx - d * 0.88, y: fy + d * 0.34 },
+                ];
+                fill_poly_aa(hdc, &pts, c);
+                draw_line_aa(hdc, fx + d * 0.38, fy - d * 0.36, fx + d * 0.92, fy + d * 0.36, pw, c);
+                draw_line_aa(hdc, fx + d * 0.92, fy - d * 0.36, fx + d * 0.38, fy + d * 0.36, pw, c);
+            }
+            Icon::ShieldCheck => {
+                let d = r * 0.82;
+                let pts = [
+                    PointF { x: fx, y: fy - d },
+                    PointF { x: fx + d * 0.86, y: fy - d * 0.58 },
+                    PointF { x: fx + d * 0.78, y: fy + d * 0.24 },
+                    PointF { x: fx, y: fy + d },
+                    PointF { x: fx - d * 0.78, y: fy + d * 0.24 },
+                    PointF { x: fx - d * 0.86, y: fy - d * 0.58 },
+                ];
+                draw_poly_aa(hdc, &pts, pw, c);
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.36, y: fy + d * 0.04 },
+                        PointF { x: fx - d * 0.08, y: fy + d * 0.34 },
+                        PointF { x: fx + d * 0.42, y: fy - d * 0.26 },
+                    ],
+                    pw,
+                    c,
+                );
+            }
+            Icon::ShieldAlert => {
+                let d = r * 0.82;
+                let pts = [
+                    PointF { x: fx, y: fy - d },
+                    PointF { x: fx + d * 0.86, y: fy - d * 0.58 },
+                    PointF { x: fx + d * 0.78, y: fy + d * 0.24 },
+                    PointF { x: fx, y: fy + d },
+                    PointF { x: fx - d * 0.78, y: fy + d * 0.24 },
+                    PointF { x: fx - d * 0.86, y: fy - d * 0.58 },
+                ];
+                draw_poly_aa(hdc, &pts, pw, c);
+                draw_line_aa(hdc, fx, fy - d * 0.38, fx, fy + d * 0.14, pw, c);
+                fill_circle_aa(hdc, fx, fy + d * 0.44, (pw * 0.58).max(1.0), c);
+            }
+            Icon::Command => {
+                let d = r * 0.34;
+                let rr = r * 0.28;
+                let rc = RECT {
+                    left: (fx - d).round() as i32,
+                    top: (fy - d).round() as i32,
+                    right: (fx + d).round() as i32,
+                    bottom: (fy + d).round() as i32,
+                };
+                round_rect_aa(hdc, &rc, 0, c, pw * 0.9, 1.5);
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    stroke_circle_aa(hdc, fx + sx * (d + rr * 0.85), fy + sy * (d + rr * 0.85), rr, pw * 0.9, c);
+                }
+            }
+            Icon::BookOpen => {
+                let d = r * 0.84;
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx, y: fy - d * 0.48 },
+                        PointF { x: fx - d * 0.86, y: fy - d * 0.68 },
+                        PointF { x: fx - d * 0.86, y: fy + d * 0.52 },
+                        PointF { x: fx, y: fy + d * 0.72 },
+                        PointF { x: fx + d * 0.86, y: fy + d * 0.52 },
+                        PointF { x: fx + d * 0.86, y: fy - d * 0.68 },
+                        PointF { x: fx, y: fy - d * 0.48 },
+                    ],
+                    pw,
+                    c,
+                );
+                draw_line_aa(hdc, fx, fy - d * 0.48, fx, fy + d * 0.72, pw, c);
+            }
+            Icon::Save => {
+                let d = r * 0.76;
+                let body = RECT {
+                    left: (fx - d).round() as i32,
+                    top: (fy - d).round() as i32,
+                    right: (fx + d).round() as i32,
+                    bottom: (fy + d).round() as i32,
+                };
+                round_rect_aa(hdc, &body, 0, c, pw, 2.5);
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.48, y: fy - d },
+                        PointF { x: fx - d * 0.48, y: fy - d * 0.28 },
+                        PointF { x: fx + d * 0.48, y: fy - d * 0.28 },
+                        PointF { x: fx + d * 0.48, y: fy - d },
+                    ],
+                    pw * 0.9,
+                    c,
+                );
+                let inner = RECT {
+                    left: (fx - d * 0.44).round() as i32,
+                    top: (fy + d * 0.16).round() as i32,
+                    right: (fx + d * 0.44).round() as i32,
+                    bottom: (fy + d).round() as i32,
+                };
+                round_rect_aa(hdc, &inner, 0, c, pw * 0.85, 1.5);
+            }
+            Icon::Copy => {
+                let d = r * 0.50;
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.45, y: fy - d * 1.15 },
+                        PointF { x: fx + d * 1.12, y: fy - d * 1.15 },
+                        PointF { x: fx + d * 1.12, y: fy + d * 0.45 },
+                    ],
+                    pw * 0.9,
+                    c,
+                );
+                let front = RECT {
+                    left: (fx - d * 1.08).round() as i32,
+                    top: (fy - d * 0.52).round() as i32,
+                    right: (fx + d * 0.58).round() as i32,
+                    bottom: (fy + d * 1.15).round() as i32,
+                };
+                round_rect_aa(hdc, &front, 0, c, pw, 2.0);
+            }
+            Icon::Trash => {
+                let d = r * 0.78;
+                draw_line_aa(hdc, fx - d * 0.86, fy - d * 0.52, fx + d * 0.86, fy - d * 0.52, pw, c);
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.34, y: fy - d * 0.52 },
+                        PointF { x: fx - d * 0.34, y: fy - d * 0.88 },
+                        PointF { x: fx + d * 0.34, y: fy - d * 0.88 },
+                        PointF { x: fx + d * 0.34, y: fy - d * 0.52 },
+                    ],
+                    pw * 0.9,
+                    c,
+                );
+                draw_polyline_aa(
+                    hdc,
+                    &[
+                        PointF { x: fx - d * 0.62, y: fy - d * 0.52 },
+                        PointF { x: fx - d * 0.48, y: fy + d * 0.86 },
+                        PointF { x: fx + d * 0.48, y: fy + d * 0.86 },
+                        PointF { x: fx + d * 0.62, y: fy - d * 0.52 },
+                    ],
+                    pw,
+                    c,
+                );
             }
         }
     }

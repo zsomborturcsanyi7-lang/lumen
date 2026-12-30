@@ -15,6 +15,7 @@ pub mod popups;
 pub mod wizard;
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -45,6 +46,8 @@ pub const TAB_W_DEFAULT: i32 = 186;
 pub const MAX_TABS: usize = 12;
 pub const LINE_H: i32 = 21;
 pub const SCROLLBAR_W: i32 = 10;
+pub const DOC_TOP_PAD: i32 = 22;
+pub const PAGE_TOP_PAD: i32 = DOC_TOP_PAD;
 pub const TIMER_ID: usize = 1;
 
 pub const VERTICALS: [&str; 6] = ["All", "Images", "Videos", "News", "Maps", "More"];
@@ -69,14 +72,20 @@ pub fn golden(container_px: i32) -> i32 {
     ((container_px as f32) / 1.618_034).round().max(8.0) as i32
 }
 
+pub fn tab_h_for(dpi: i32, compact: bool) -> i32 {
+    sc(if compact { 30 } else { 36 }, dpi)
+}
 pub fn tab_h(dpi: i32) -> i32 {
-    sc(36, dpi)
+    tab_h_for(dpi, false)
 }
 pub fn bar_h(dpi: i32) -> i32 {
     sc(44, dpi)
 }
 pub fn book_h(dpi: i32) -> i32 {
     sc(28, dpi)
+}
+pub fn top_h_for(dpi: i32, compact: bool) -> i32 {
+    tab_h_for(dpi, compact) + bar_h(dpi) + book_h(dpi)
 }
 pub fn top_h(dpi: i32) -> i32 {
     tab_h(dpi) + bar_h(dpi) + book_h(dpi)
@@ -94,6 +103,9 @@ pub struct Backbuffer {
 
 impl Backbuffer {
     pub unsafe fn new(screen_dc: HDC, w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -135,6 +147,34 @@ impl Backbuffer {
                 h,
             })
         }
+    }
+
+    /// Shrinks the persistent DIB if the viewport is significantly smaller than the allocated buffer.
+    pub fn shrink_if_idle(&mut self, w: i32, h: i32) -> bool {
+        if w < 1 || h < 1 {
+            return false;
+        }
+        let cur_px = (self.w as i64) * (self.h as i64);
+        let new_px = (w as i64) * (h as i64);
+        let shrunk_much = cur_px > new_px.saturating_mul(3) / 2
+            || self.w - w > 256
+            || self.h - h > 256;
+        if !shrunk_much {
+            return false;
+        }
+        unsafe {
+            let dc = GetDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return false;
+            }
+            let next = Self::new(dc, w, h);
+            ReleaseDC(std::ptr::null_mut(), dc);
+            if let Some(nb) = next {
+                *self = nb;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -178,23 +218,67 @@ pub unsafe fn with_wide<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
     f(&v)
 }
 
-pub fn enable_dpi_awareness() -> bool {
-    type FnSetCtx = unsafe extern "system" fn(*const c_void) -> i32;
-    type FnSetAware = unsafe extern "system" fn() -> i32;
-    unsafe {
+type FnSetCtx = unsafe extern "system" fn(*const c_void) -> i32;
+type FnSetAware = unsafe extern "system" fn() -> i32;
+type FnGetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
+type FnDwmSetWindowAttribute = unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
+type FnDwmExtendFrame = unsafe extern "system" fn(HWND, *const DwmMargins) -> i32;
+
+struct User32DpiApi {
+    set_ctx: Option<FnSetCtx>,
+    set_aware: Option<FnSetAware>,
+    get_dpi: Option<FnGetDpiForWindow>,
+}
+
+struct DwmApi {
+    set_attr: Option<FnDwmSetWindowAttribute>,
+    extend: Option<FnDwmExtendFrame>,
+}
+
+static USER32_DPI: OnceLock<User32DpiApi> = OnceLock::new();
+static DWM_API: OnceLock<DwmApi> = OnceLock::new();
+
+fn user32_dpi_api() -> &'static User32DpiApi {
+    USER32_DPI.get_or_init(|| unsafe {
         let u32_name = wide("user32.dll");
         let h = LoadLibraryW(u32_name.as_ptr());
         if h.is_null() {
-            return false;
+            return User32DpiApi { set_ctx: None, set_aware: None, get_dpi: None };
         }
-        if let Some(p) = GetProcAddress(h, b"SetProcessDpiAwarenessContext\0".as_ptr()) {
-            let f: FnSetCtx = std::mem::transmute(p);
+        let set_ctx = GetProcAddress(h, b"SetProcessDpiAwarenessContext\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnSetCtx>(p));
+        let set_aware = GetProcAddress(h, b"SetProcessDPIAware\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnSetAware>(p));
+        let get_dpi = GetProcAddress(h, b"GetDpiForWindow\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnGetDpiForWindow>(p));
+        User32DpiApi { set_ctx, set_aware, get_dpi }
+    })
+}
+
+fn dwm_api() -> &'static DwmApi {
+    DWM_API.get_or_init(|| unsafe {
+        let dll = wide("dwmapi.dll");
+        let h = LoadLibraryW(dll.as_ptr());
+        if h.is_null() {
+            return DwmApi { set_attr: None, extend: None };
+        }
+        let set_attr = GetProcAddress(h, b"DwmSetWindowAttribute\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnDwmSetWindowAttribute>(p));
+        let extend = GetProcAddress(h, b"DwmExtendFrameIntoClientArea\0".as_ptr())
+            .map(|p| std::mem::transmute::<_, FnDwmExtendFrame>(p));
+        DwmApi { set_attr, extend }
+    })
+}
+
+pub fn enable_dpi_awareness() -> bool {
+    let api = user32_dpi_api();
+    unsafe {
+        if let Some(f) = api.set_ctx {
             if f((-4isize) as *const c_void) != 0 {
                 return true;
             }
         }
-        if let Some(p) = GetProcAddress(h, b"SetProcessDPIAware\0".as_ptr()) {
-            let f: FnSetAware = std::mem::transmute(p);
+        if let Some(f) = api.set_aware {
             return f() != 0;
         }
     }
@@ -214,18 +298,10 @@ pub fn system_dpi() -> i32 {
 }
 
 pub fn window_dpi(hwnd: HWND) -> i32 {
-    type FnGetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
-    unsafe {
-        let u32_name = wide("user32.dll");
-        let h = LoadLibraryW(u32_name.as_ptr());
-        if !h.is_null() {
-            if let Some(p) = GetProcAddress(h, b"GetDpiForWindow\0".as_ptr()) {
-                let f: FnGetDpiForWindow = std::mem::transmute(p);
-                let d = f(hwnd) as i32;
-                if (72..=384).contains(&d) {
-                    return d;
-                }
-            }
+    if let Some(f) = user32_dpi_api().get_dpi {
+        let d = unsafe { f(hwnd) } as i32;
+        if (72..=384).contains(&d) {
+            return d;
         }
     }
     system_dpi()
@@ -240,17 +316,9 @@ struct DwmMargins {
 }
 
 pub unsafe fn apply_dwm_theme(hwnd: HWND, th: &Theme) {
-    type FnDwmSetWindowAttribute =
-        unsafe extern "system" fn(HWND, u32, *const c_void, u32) -> i32;
-    type FnDwmExtendFrame = unsafe extern "system" fn(HWND, *const DwmMargins) -> i32;
-    let dll = wide("dwmapi.dll");
+    let api = dwm_api();
     unsafe {
-        let h = LoadLibraryW(dll.as_ptr());
-        if h.is_null() {
-            return;
-        }
-        if let Some(p) = GetProcAddress(h, b"DwmSetWindowAttribute\0".as_ptr()) {
-            let set_attr: FnDwmSetWindowAttribute = std::mem::transmute(p);
+        if let Some(set_attr) = api.set_attr {
             let dark: i32 = if th.dark { 1 } else { 0 };
             let _ = set_attr(hwnd, 20, &dark as *const _ as *const c_void, 4);
             let corner: i32 = 2;
@@ -260,8 +328,7 @@ pub unsafe fn apply_dwm_theme(hwnd: HWND, th: &Theme) {
             let brd = th.border;
             let _ = set_attr(hwnd, 34, &brd as *const _ as *const c_void, 4);
         }
-        if let Some(p) = GetProcAddress(h, b"DwmExtendFrameIntoClientArea\0".as_ptr()) {
-            let extend: FnDwmExtendFrame = std::mem::transmute(p);
+        if let Some(extend) = api.extend {
             let m = DwmMargins {
                 cx_left: 0,
                 cx_right: 0,
@@ -399,12 +466,102 @@ pub fn favicon_color(host: &str) -> u32 {
     }
 }
 
-pub fn host_of(url: &str) -> String {
+/// Zero-alloc host slice extractor (`https://example.com/path` -> `example.com`).
+pub fn host_slice(url: &str) -> &str {
     let u = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
-    u.split('/').next().unwrap_or(u).to_string()
+    u.split('/').next().unwrap_or(u)
+}
+
+pub fn host_of(url: &str) -> String {
+    host_slice(url).to_string()
+}
+
+/// Zero-alloc ASCII case-insensitive substring check.
+#[inline]
+pub fn contains_ascii_ci(hay: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = hay.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()]
+            .iter()
+            .zip(n)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stack formatter helpers to eliminate per-frame heap allocations in chrome/popups.
+pub fn fmt_u64<'a>(buf: &'a mut [u8; 24], mut n: u64) -> &'a str {
+    if n == 0 {
+        buf[0] = b'0';
+        return unsafe { std::str::from_utf8_unchecked(&buf[..1]) };
+    }
+    let mut i = buf.len();
+    while n > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+pub fn fmt_suffix_u64<'a>(buf: &'a mut [u8; 32], mut n: u64, suffix: &[u8]) -> &'a str {
+    let slen = suffix.len().min(12);
+    let mut i = buf.len() - slen;
+    buf[i..i + slen].copy_from_slice(&suffix[..slen]);
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 && i > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    unsafe { std::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+pub fn fmt_prefix_suffix_u64<'a>(
+    buf: &'a mut [u8; 40],
+    prefix: &[u8],
+    n: u64,
+    suffix: &[u8],
+) -> &'a str {
+    let mut num = [0u8; 24];
+    let ns = fmt_u64(&mut num, n).as_bytes();
+    let plen = prefix.len().min(buf.len());
+    let nlen = ns.len().min(buf.len().saturating_sub(plen));
+    let slen = suffix.len().min(buf.len().saturating_sub(plen + nlen));
+    buf[..plen].copy_from_slice(&prefix[..plen]);
+    buf[plen..plen + nlen].copy_from_slice(&ns[..nlen]);
+    buf[plen + nlen..plen + nlen + slen].copy_from_slice(&suffix[..slen]);
+    unsafe { std::str::from_utf8_unchecked(&buf[..plen + nlen + slen]) }
+}
+
+pub fn fmt_pair_u64<'a>(buf: &'a mut [u8; 32], a: u64, sep: u8, b: u64) -> &'a str {
+    let mut na = [0u8; 24];
+    let mut nb = [0u8; 24];
+    let sa = fmt_u64(&mut na, a).as_bytes();
+    let sb = fmt_u64(&mut nb, b).as_bytes();
+    let al = sa.len().min(buf.len().saturating_sub(2));
+    buf[..al].copy_from_slice(&sa[..al]);
+    buf[al] = sep;
+    let bl = sb.len().min(buf.len().saturating_sub(al + 1));
+    buf[al + 1..al + 1 + bl].copy_from_slice(&sb[..bl]);
+    unsafe { std::str::from_utf8_unchecked(&buf[..al + 1 + bl]) }
 }
 
 // ---------------------------------------------------------------------------
@@ -750,7 +907,13 @@ pub unsafe fn paint_buffered(s: &mut State, screen_dc: HDC) {
         None => true,
     };
     if need_alloc {
-        s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, h) };
+        if let Some(bb) = s.backbuffer.as_mut() {
+            if !bb.shrink_if_idle(w, h) {
+                s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, h) };
+            }
+        } else {
+            s.backbuffer = unsafe { Backbuffer::new(screen_dc, w, h) };
+        }
     }
     if let Some(bb) = s.backbuffer.take() {
         let mem_dc = bb.hdc;
@@ -765,10 +928,70 @@ pub unsafe fn paint_buffered(s: &mut State, screen_dc: HDC) {
     unsafe { paint_content(s, screen_dc, w, h) };
 }
 
+/// Repaints only `dirty` into the persistent backbuffer and blits strictly that region
+/// (fast path for blinking caret, loading progress bar, and localized hover updates).
+pub unsafe fn paint_rect_buffered(s: &mut State, screen_dc: HDC, dirty: RECT) {
+    let (w, h) = s.size;
+    let x0 = dirty.left.clamp(0, w);
+    let y0 = dirty.top.clamp(0, h);
+    let x1 = dirty.right.clamp(0, w);
+    let y1 = dirty.bottom.clamp(0, h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let match_sz = matches!(&s.backbuffer, Some(bb) if bb.w == w && bb.h == h);
+    if !match_sz {
+        unsafe { paint_buffered(s, screen_dc) };
+        return;
+    }
+    if let Some(bb) = s.backbuffer.take() {
+        let mem_dc = bb.hdc;
+        let mem_bits = bb.bits;
+        let dpi = s.dpi;
+        let top = s.top_h();
+        unsafe { gfx::begin_frame(mem_dc, mem_bits, w, h) };
+        unsafe {
+            SetBkMode(mem_dc, TRANSPARENT as i32);
+            s.ensure_fonts();
+            let old_font = SelectObject(mem_dc, s.fonts_ref().ui as *mut c_void);
+            if y0 < top {
+                chrome::paint_chrome(s, mem_dc, w, dpi);
+            }
+            if y1 > top {
+                fill_rect(
+                    mem_dc,
+                    &RECT { left: x0, top: y0.max(top), right: x1, bottom: y1 },
+                    s.theme.main_bg,
+                );
+                if s.tabs[s.active].engine == EngineMode::Lite {
+                    if s.tabs[s.active].url == "lumen://welcome" {
+                        wizard::paint_onboarding(s, mem_dc, w, h);
+                    } else if s.tabs[s.active].url == "lumen://ticket" {
+                        wizard::paint_ticket(s, mem_dc, w, h);
+                    } else if s.tabs[s.active].is_new_tab() {
+                        page::paint_newtab(s, mem_dc, w, h);
+                    } else if !s.tabs[s.active].doc.results.is_empty() {
+                        page::paint_search_results(s, mem_dc, w, h);
+                    } else {
+                        page::paint_document(s, mem_dc, h);
+                    }
+                    page::paint_scrollbar(s, mem_dc, w, h);
+                }
+            }
+            popups::paint_overlays(s, mem_dc, w, h);
+            SelectObject(mem_dc, old_font);
+        }
+        gfx::end_frame();
+        unsafe { BitBlt(screen_dc, x0, y0, x1 - x0, y1 - y0, mem_dc, x0, y0, SRCCOPY) };
+        s.backbuffer = Some(bb);
+        s.paints += 1;
+    }
+}
+
 unsafe fn paint_content(s: &mut State, hdc: HDC, w: i32, h: i32) {
     let th = s.theme;
     let dpi = s.dpi;
-    let top = top_h(dpi);
+    let top = s.top_h();
     s.ensure_fonts();
     unsafe {
         SetBkMode(hdc, TRANSPARENT as i32);
@@ -810,14 +1033,13 @@ unsafe fn paint_content(s: &mut State, hdc: HDC, w: i32, h: i32) {
                 true,
             );
             SelectObject(hdc, s.fonts_ref().ui_small as *mut c_void);
-            let st = s.tabs[s.active].status.clone();
             text_at(
                 hdc,
                 PAD * 4,
                 top + (h - top) / 2 + 8,
                 w - PAD * 8,
                 22,
-                &st,
+                &s.tabs[s.active].status,
                 th.accent,
                 true,
             );
@@ -832,7 +1054,7 @@ unsafe fn paint_content(s: &mut State, hdc: HDC, w: i32, h: i32) {
                 page::layout_active_tab(s, hdc, w);
             }
 
-            let st = &s.tabs[s.active].status;
+            let st = s.tabs[s.active].status.as_str();
             let show_banner = st.starts_with("BLOCKED")
                 || st.starts_with("error:")
                 || st.starts_with("loading")
@@ -840,7 +1062,9 @@ unsafe fn paint_content(s: &mut State, hdc: HDC, w: i32, h: i32) {
                 || st.contains("Installed")
                 || st.contains("trimmed")
                 || st.contains("copied")
-                || st.contains("removed");
+                || st.contains("removed")
+                || st.contains("Saved")
+                || st.contains("Exported");
             if show_banner {
                 let b_clr = if st.starts_with("BLOCKED") || st.starts_with("error:") {
                     th.danger

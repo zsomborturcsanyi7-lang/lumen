@@ -1,8 +1,10 @@
 # Reproducible head-to-head benchmark suite: Lumen vs Microsoft Edge vs Google Chrome
+# Runs offscreen / headless so it does not steal focus or cover the user's desktop.
 # Usage: powershell -ExecutionPolicy Bypass -File .\scripts\bench_compare.ps1 [-Trials 3] [-OutJson .\bench_results.json]
 param(
     [int]$Trials = 3,
-    [string]$OutJson = ""
+    [string]$OutJson = "",
+    [switch]$Visible
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,6 +14,40 @@ using System.Runtime.InteropServices;
 public static class WinBenchApi {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr val);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags,
+        IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation);
+    [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr hObject);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute;
+        public int dwFlags; public short wShowWindow; public short cbReserved2;
+        public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId;
+    }
+    public static int StartNoActivate(string exe, string args, bool hidden) {
+        STARTUPINFO si = new STARTUPINFO();
+        si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        si.dwFlags = 1; // STARTF_USESHOWWINDOW
+        si.wShowWindow = hidden ? (short)0 : (short)4; // SW_HIDE or SW_SHOWNOACTIVATE
+        PROCESS_INFORMATION pi;
+        string cmd = "\"" + exe + "\" " + args;
+        if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi)) {
+            throw new InvalidOperationException("CreateProcessW failed: " + Marshal.GetLastWin32Error());
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return pi.dwProcessId;
+    }
 }
 "@
 [void][WinBenchApi]::SetProcessDpiAwarenessContext([IntPtr](-4))
@@ -87,12 +123,16 @@ function Get-TreeStats([int]$rootPid) {
 function Kill-Tree([int]$rootPid, [string]$marker) {
     $stats = Get-TreeStats $rootPid
     foreach ($pidVal in $stats.Pids) {
-        if ($pidVal -ne $rootPid) { Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue }
+        if ($pidVal -ne $rootPid -and $pidVal -ne $PID) { Stop-Process -Id $pidVal -Force -ErrorAction SilentlyContinue }
     }
-    Stop-Process -Id $rootPid -Force -ErrorAction SilentlyContinue
+    if ($rootPid -ne $PID) { Stop-Process -Id $rootPid -Force -ErrorAction SilentlyContinue }
     if (-not [string]::IsNullOrEmpty($marker)) {
         Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -like "*$marker*" } |
+            Where-Object {
+                $_.ProcessId -ne $PID -and
+                ($_.Name -match '^(lumen|msedge|msedgewebview2|chrome)\.exe$') -and
+                $_.CommandLine -like "*$marker*"
+            } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -167,18 +207,31 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $oldApp = $env:APPDATA
     $oldSkip = $env:LUMEN_SKIP_ONBOARD
+    $oldOff = $env:LUMEN_OFFSCREEN
     $p = $null
     try {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         if ($isLumen) {
             $env:APPDATA = $tmp
             $env:LUMEN_SKIP_ONBOARD = '1'
-            $p = Start-Process -FilePath $exe -ArgumentList $url -PassThru
+            if (-not $Visible) {
+                $env:LUMEN_OFFSCREEN = '1'
+                $pidNum = [WinBenchApi]::StartNoActivate($exe, "`"$url`"", $false)
+                $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+            } else {
+                $p = Start-Process -FilePath $exe -ArgumentList $url -PassThru
+            }
         } else {
-            $args = "--user-data-dir=`"$tmp`" --no-first-run --no-default-browser-check --new-window `"$url`""
-            $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            $extra = if ($Visible) { '' } else { '--window-position=-32000,-32000 --window-size=1280,800 ' }
+            $args = "--user-data-dir=`"$tmp`" $extra--no-first-run --no-default-browser-check --new-window `"$url`""
+            if (-not $Visible) {
+                $pidNum = [WinBenchApi]::StartNoActivate($exe, $args, $false)
+                $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+            } else {
+                $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            }
         }
-        $launchMs = Wait-WindowVisible $p 8000
+        $launchMs = if ($null -ne $p) { Wait-WindowVisible $p 8000 } else { -1.0 }
         $midSec = [Math]::Max(2, [int]($settleSec / 2))
         Start-Sleep -Seconds $midSec
         $mid = Get-TreeStats $p.Id
@@ -202,6 +255,7 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]
         if ($null -ne $p) { Kill-Tree $p.Id $tag }
         $env:APPDATA = $oldApp
         if ($null -eq $oldSkip) { Remove-Item Env:LUMEN_SKIP_ONBOARD -ErrorAction SilentlyContinue } else { $env:LUMEN_SKIP_ONBOARD = $oldSkip }
+        if ($null -eq $oldOff) { Remove-Item Env:LUMEN_OFFSCREEN -ErrorAction SilentlyContinue } else { $env:LUMEN_OFFSCREEN = $oldOff }
         Remove-TempDir $tmp
     }
 }
@@ -213,6 +267,7 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
     $mfile = Join-Path $tmp 'metrics.json'
     $oldApp = $env:APPDATA
     $oldSkip = $env:LUMEN_SKIP_ONBOARD
+    $oldOff = $env:LUMEN_OFFSCREEN
     $oldMet = $env:LUMEN_METRICS_FILE
     $oldAuto = $env:LUMEN_AUTO_EXIT_SECS
     $p = $null
@@ -223,7 +278,13 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
             $env:LUMEN_SKIP_ONBOARD = '1'
             $env:LUMEN_METRICS_FILE = $mfile
             $env:LUMEN_AUTO_EXIT_SECS = '14'
-            $p = Start-Process -FilePath $exe -ArgumentList $url -PassThru
+            if (-not $Visible) {
+                $env:LUMEN_OFFSCREEN = '1'
+                $pidNum = [WinBenchApi]::StartNoActivate($exe, "`"$url`"", $false)
+                $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+            } else {
+                $p = Start-Process -FilePath $exe -ArgumentList $url -PassThru
+            }
             $wallMs = -1.0; $navMs = -1.0; $eng = 'lite'
             while ($sw.ElapsedMilliseconds -lt 12000) {
                 if (Test-Path $mfile) {
@@ -249,8 +310,14 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
                 WallMs = $wallMs
             }
         } else {
-            $args = "--user-data-dir=`"$tmp`" --remote-debugging-port=$port --no-first-run --no-default-browser-check --new-window `"$url`""
-            $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            $headless = if ($Visible) { '' } else { '--headless=new --window-size=1280,800 ' }
+            $args = "$headless--user-data-dir=`"$tmp`" --remote-debugging-port=$port --no-first-run --no-default-browser-check --new-window `"$url`""
+            if (-not $Visible) {
+                $pidNum = [WinBenchApi]::StartNoActivate($exe, $args, $true)
+                $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+            } else {
+                $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+            }
             $wsUrl = $null
             while ($sw.ElapsedMilliseconds -lt 10000 -and $null -eq $wsUrl) {
                 try {
@@ -302,12 +369,15 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
         if ($null -ne $p) { Kill-Tree $p.Id $tag }
         $env:APPDATA = $oldApp
         if ($null -eq $oldSkip) { Remove-Item Env:LUMEN_SKIP_ONBOARD -ErrorAction SilentlyContinue } else { $env:LUMEN_SKIP_ONBOARD = $oldSkip }
+        if ($null -eq $oldOff) { Remove-Item Env:LUMEN_OFFSCREEN -ErrorAction SilentlyContinue } else { $env:LUMEN_OFFSCREEN = $oldOff }
         if ($null -eq $oldMet) { Remove-Item Env:LUMEN_METRICS_FILE -ErrorAction SilentlyContinue } else { $env:LUMEN_METRICS_FILE = $oldMet }
         if ($null -eq $oldAuto) { Remove-Item Env:LUMEN_AUTO_EXIT_SECS -ErrorAction SilentlyContinue } else { $env:LUMEN_AUTO_EXIT_SECS = $oldAuto }
         Remove-TempDir $tmp
     }
 }
 
+$preLumen = @(Get-Process -Name 'lumen' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$preWv2   = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $os = Get-CimInstance Win32_OperatingSystem
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $ramGb = [Math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
@@ -388,22 +458,35 @@ $loadSummary = @()
 foreach ($u in $loadSites) {
     foreach ($b in $browsers) {
         $sub = @($loadTrials | Where-Object { $_.Browser -eq $b.Name -and $_.Url -eq $u })
+        $okWalls = @($sub.WallMs | Where-Object { $_ -ge 0 })
+        $wMin = if ($okWalls.Count -gt 0) { [Math]::Round(($okWalls | Measure-Object -Minimum).Minimum, 1) } else { -1.0 }
+        $wMax = if ($okWalls.Count -gt 0) { [Math]::Round(($okWalls | Measure-Object -Maximum).Maximum, 1) } else { -1.0 }
         $obj = [PSCustomObject]@{
             Browser = $b.Name
             Url = $u
+            OkTrials = $okWalls.Count
+            TotalTrials = $sub.Count
             DclMed = Median @($sub.DclMs)
             NavMed = Median @($sub.NavMs)
             WallMed = Median @($sub.WallMs)
-            WallMin = [Math]::Round(($sub.WallMs | Where-Object { $_ -ge 0 } | Measure-Object -Minimum).Minimum, 1)
-            WallMax = [Math]::Round(($sub.WallMs | Where-Object { $_ -ge 0 } | Measure-Object -Maximum).Maximum, 1)
+            WallMin = $wMin
+            WallMax = $wMax
         }
         $loadSummary += $obj
-        Write-Output ("SUM_LOAD|$($obj.Browser)|$($obj.Url)|DCL_MED=$($obj.DclMed)|NAV_MED=$($obj.NavMed)|WALL_MED=$($obj.WallMed) ($($obj.WallMin)-$($obj.WallMax))")
+        Write-Output ("SUM_LOAD|$($obj.Browser)|$($obj.Url)|OK=$($obj.OkTrials)/$($obj.TotalTrials)|DCL_MED=$($obj.DclMed)|NAV_MED=$($obj.NavMed)|WALL_MED=$($obj.WallMed) ($($obj.WallMin)-$($obj.WallMax))")
     }
 }
 
+$postLumen = @(Get-Process -Name 'lumen' -ErrorAction SilentlyContinue | Where-Object { $preLumen -notcontains $_.Id } | Select-Object -ExpandProperty Id)
+$postWv2   = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Where-Object { $preWv2 -notcontains $_.Id } | Select-Object -ExpandProperty Id)
+$strayProcs = $postLumen.Count + $postWv2.Count
+Write-Output ("STRAY_PROCS=$strayProcs|LUMEN=$($postLumen.Count)|NEW_WV2=$($postWv2.Count)")
+
 if (-not [string]::IsNullOrEmpty($OutJson)) {
     @{
+        timestamp = (Get-Date).ToString('o')
+        mode = if ($Visible) { 'visible' } else { 'offscreen_headless' }
+        stray_procs = $strayProcs
         system = @{ os = $os.Caption; cpu = $cpu.Name.Trim(); ram_gb = $ramGb }
         binaries = $diskFootprints
         resource_trials = $resTrials

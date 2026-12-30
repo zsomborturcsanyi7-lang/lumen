@@ -12,20 +12,50 @@ use crate::extstore;
 use crate::theme::{blend, rgb};
 
 use super::gfx::{self, argb};
-use super::hit::{HoverTarget, field_rect, tab_width, visible_bookmarks_count};
-use super::icons::{Icon, draw_icon, draw_spinner, paint_brand_icon};
+use super::hit::{
+    HoverTarget, field_rect, new_tab_btn_x, shield_badge_rect, tab_mute_rect, tab_span,
+    visible_bookmarks_count,
+};
+use super::icons::{Icon, draw_icon, draw_spinner, draw_status_dot, paint_brand_icon};
 use super::{
     EngineMode, PAD, bar_h, draw_bitmap_fit, favicon_color, fill_rect, fill_round,
-    fill_round_border, hline, host_of, sc, tab_h, text_at, text_width, top_h,
+    fill_round_border, fmt_prefix_suffix_u64, fmt_suffix_u64, fmt_u64, hline, host_slice, sc,
+    tab_h_for, text_at, text_width,
 };
+
+fn format_search_placeholder<'a>(buf: &'a mut [u8; 64], engine: &str) -> &'a str {
+    let pre = b"Search (";
+    let post = b") or enter URL\xE2\x80\xA6";
+    let short = engine.split(" (").next().unwrap_or(engine);
+    let max_e = buf.len().saturating_sub(pre.len() + post.len());
+    let mut el = short.len().min(max_e);
+    while el > 0 && !short.is_char_boundary(el) {
+        el -= 1;
+    }
+    buf[..pre.len()].copy_from_slice(pre);
+    buf[pre.len()..pre.len() + el].copy_from_slice(&short.as_bytes()[..el]);
+    buf[pre.len() + el..pre.len() + el + post.len()].copy_from_slice(post);
+    std::str::from_utf8(&buf[..pre.len() + el + post.len()]).unwrap_or("Search or enter URL…")
+}
+
+fn lower_host_stack<'a>(buf: &'a mut [u8; 128], host: &str) -> Option<&'a str> {
+    let b = host.as_bytes();
+    if b.is_empty() || b.len() > buf.len() || !host.is_ascii() {
+        return None;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        buf[i] = ch.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..b.len()]).ok()
+}
 
 pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
     let th = s.theme;
-    let th_px = tab_h(dpi);
+    let th_px = tab_h_for(dpi, s.settings.compact_tabs);
     let bh_px = bar_h(dpi);
-    let top = top_h(dpi);
+    let top = s.top_h();
     let fonts = s.fonts_ref();
-    let ico_sz = super::golden(sc(26, dpi));
+    let ico_sz = super::golden(sc(if s.settings.compact_tabs { 22 } else { 26 }, dpi));
 
     unsafe {
         // 1) TAB STRIP + TOP-LEFT EMBLEM + INTEGRATED WINDOW CONTROLS
@@ -34,7 +64,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         if brand_hov > 0.01 {
             fill_round(
                 hdc,
-                &RECT { left: 4, top: 4, right: sc(40, dpi), bottom: th_px - 4 },
+                &RECT { left: 4, top: 3, right: sc(40, dpi), bottom: th_px - 3 },
                 blend(th.tabs_bg, th.hover_bg, brand_hov),
                 9,
             );
@@ -49,13 +79,13 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             th.accent_deep,
         );
 
-        let bx0 = sc(44, dpi);
-        let tw = tab_width(s.tabs.len(), w, dpi);
         for (i, t) in s.tabs.iter().enumerate() {
-            let left = bx0 + i as i32 * tw;
+            let (left, tw) = tab_span(&s.tabs, i, w, dpi);
             let active = i == s.active;
-            let h_amt = s.hover_alpha(&HoverTarget::Tab(i))
-                .max(s.hover_alpha(&HoverTarget::TabClose(i)));
+            let h_amt = s
+                .hover_alpha(&HoverTarget::Tab(i))
+                .max(s.hover_alpha(&HoverTarget::TabClose(i)))
+                .max(s.hover_alpha(&HoverTarget::TabMute(i)));
             let bg = if active {
                 th.tab_active
             } else if h_amt > 0.01 {
@@ -65,7 +95,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             };
             let r = RECT {
                 left,
-                top: if active { 4 } else { 6 },
+                top: if active { 3 } else { 5 },
                 right: left + tw - 2,
                 bottom: th_px + if active { 4 } else { 0 },
             };
@@ -79,16 +109,70 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             } else if i + 1 < s.tabs.len() && i + 1 != s.active {
                 fill_rect(
                     hdc,
-                    &RECT { left: left + tw - 2, top: 9, right: left + tw - 1, bottom: th_px - 6 },
+                    &RECT { left: left + tw - 2, top: 8, right: left + tw - 1, bottom: th_px - 5 },
                     th.border,
                 );
             }
 
-            let host = host_of(&t.url).to_ascii_lowercase();
+            let host = host_slice(&t.url);
+            let mut hbuf = [0u8; 128];
+            let fav_opt = if s.favicons.is_empty() {
+                None
+            } else if let Some(hl) = lower_host_stack(&mut hbuf, host) {
+                s.favicons.get(hl)
+            } else {
+                None
+            };
+
+            if t.pinned {
+                // Sleek compact icon-only pinned tab with subtle top accent dot & no close button
+                let ico_cx = left + (tw - 2) / 2;
+                let ico_cy = th_px / 2 + 1;
+                let ico_x = ico_cx - ico_sz / 2;
+                let ico_y = ico_cy - ico_sz / 2;
+                if t.loading {
+                    draw_spinner(
+                        hdc,
+                        ico_cx,
+                        ico_cy,
+                        ico_sz,
+                        s.anim.spinner_deg,
+                        s.anim.spinner_phase,
+                        th.accent,
+                    );
+                } else if let Some(fav) = fav_opt {
+                    draw_bitmap_fit(hdc, fav, ico_x, ico_y, ico_sz, ico_sz);
+                } else {
+                    draw_icon(hdc, Icon::Pin, ico_cx, ico_cy, ico_sz - 1, if active { th.accent } else { th.icon });
+                }
+                if t.playing_audio || t.muted {
+                    draw_status_dot(
+                        hdc,
+                        (left + tw - sc(9, dpi)) as f32,
+                        (th_px - sc(8, dpi)) as f32,
+                        sc(3, dpi) as f32,
+                        if t.muted { th.gold } else { th.green },
+                        bg,
+                    );
+                } else {
+                    gfx::fill_circle_aa(
+                        hdc,
+                        ico_cx as f32,
+                        sc(7, dpi) as f32,
+                        1.8,
+                        argb(if active { 255 } else { 150 }, th.accent),
+                    );
+                }
+                continue;
+            }
+
             let ico_x = left + sc(9, dpi);
             let ico_y = (th_px - ico_sz) / 2 + 1;
             let ico_cx = ico_x + ico_sz / 2;
             let ico_cy = ico_y + ico_sz / 2;
+            let show_audio_pill = t.playing_audio || t.muted || t.keep_awake;
+            let wide_tab = tw >= sc(102, dpi);
+
             if t.loading {
                 draw_spinner(
                     hdc,
@@ -99,19 +183,19 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                     s.anim.spinner_phase,
                     th.accent,
                 );
-            } else if t.keep_awake {
-                draw_icon(hdc, Icon::MusicNote, ico_cx, ico_cy, ico_sz, th.green);
-            } else if t.playing_audio {
-                draw_icon(hdc, Icon::VolumeOn, ico_cx, ico_cy, ico_sz, th.accent);
+            } else if show_audio_pill && !wide_tab {
+                let m_clr = if t.muted { th.gold } else if t.keep_awake { th.green } else { th.accent };
+                let m_ico = if t.muted { Icon::VolumeOff } else if t.keep_awake { Icon::MusicNote } else { Icon::VolumeOn };
+                draw_icon(hdc, m_ico, ico_cx, ico_cy, ico_sz, m_clr);
             } else if t.discarded {
                 draw_icon(hdc, Icon::SleepMoon, ico_cx, ico_cy, ico_sz, th.dim);
-            } else if let Some(fav) = s.favicons.get(&host) {
+            } else if let Some(fav) = fav_opt {
                 draw_bitmap_fit(hdc, fav, ico_x, ico_y, ico_sz, ico_sz);
             } else {
                 let fav_clr = if t.is_new_tab() || t.url.starts_with("lumen://") {
                     th.accent
                 } else {
-                    favicon_color(&host)
+                    favicon_color(host)
                 };
                 fill_round(
                     hdc,
@@ -121,22 +205,65 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 );
             }
 
-            let title = if t.title.is_empty() {
-                if t.is_new_tab() { "New Tab".to_string() } else { host }
+            let title = if !t.title.is_empty() {
+                t.title.as_str()
+            } else if t.is_new_tab() {
+                "New Tab"
             } else {
-                t.title.clone()
+                host
+            };
+            let right_tab_reserve = if show_audio_pill && wide_tab {
+                sc(82, dpi)
+            } else {
+                sc(60, dpi)
             };
             SelectObject(hdc, if active { fonts.ui_bold } else { fonts.ui } as *mut c_void);
             text_at(
                 hdc,
                 left + sc(32, dpi),
                 2,
-                (tw - sc(60, dpi)).max(20),
+                (tw - right_tab_reserve).max(16),
                 th_px - 2,
-                &title,
+                title,
                 if active { th.text } else { th.dim },
                 false,
             );
+
+            if show_audio_pill && wide_tab {
+                if let Some((mx0, my0, mx1, my1)) = tab_mute_rect(left, tw, th_px, dpi, false) {
+                    let mhov = s.hover_alpha(&HoverTarget::TabMute(i));
+                    if mhov > 0.01 {
+                        fill_round(
+                            hdc,
+                            &RECT { left: mx0, top: my0, right: mx1, bottom: my1 },
+                            blend(bg, th.hover_bg, mhov),
+                            7,
+                        );
+                    }
+                    let m_clr = if t.muted {
+                        th.gold
+                    } else if t.keep_awake {
+                        th.green
+                    } else {
+                        th.accent
+                    };
+                    let m_ico = if t.muted {
+                        Icon::VolumeOff
+                    } else if t.keep_awake {
+                        Icon::MusicNote
+                    } else {
+                        Icon::VolumeOn
+                    };
+                    draw_icon(
+                        hdc,
+                        m_ico,
+                        (mx0 + mx1) / 2,
+                        (my0 + my1) / 2,
+                        super::golden(sc(20, dpi)),
+                        m_clr,
+                    );
+                }
+            }
 
             let chov = s.hover_alpha(&HoverTarget::TabClose(i));
             let cx_r = sc(26, dpi);
@@ -145,9 +272,9 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                     hdc,
                     &RECT {
                         left: left + tw - cx_r,
-                        top: 8,
+                        top: 7,
                         right: left + tw - sc(6, dpi),
-                        bottom: th_px - 6,
+                        bottom: th_px - 5,
                     },
                     blend(bg, th.hover_bg, chov),
                     8,
@@ -158,45 +285,50 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 Icon::Close,
                 left + tw - cx_r + sc(10, dpi),
                 th_px / 2 + 1,
-                super::golden(sc(19, dpi)),
+                super::golden(sc(18, dpi)),
                 if active || chov > 0.2 { th.text } else { th.dim },
             );
         }
 
-        // Smooth spring-gliding top accent indicator across tabs
+        // Smooth spring-gliding top accent indicator across active tab
+        let (act_x, act_w) = tab_span(&s.tabs, s.active, w, dpi);
         let ind_x = if s.anim.tab_pill_x.initialized {
             s.anim.tab_pill_x.pos.round() as i32
         } else {
-            bx0 + s.active as i32 * tw
+            act_x
         };
         let ind_w = if s.anim.tab_pill_w.initialized {
             s.anim.tab_pill_w.pos.round() as i32
         } else {
-            tw
+            act_w
         };
         let ind_clr = if s.tabs[s.active].engine == EngineMode::Pro {
             th.green
         } else {
             th.accent
         };
-        fill_round(
-            hdc,
-            &RECT {
-                left: ind_x + sc(10, dpi),
-                top: 4,
-                right: ind_x + ind_w - sc(12, dpi),
-                bottom: 7,
-            },
-            ind_clr,
-            2,
-        );
+        let pad_i = if ind_w <= sc(44, dpi) { sc(7, dpi) } else { sc(10, dpi) };
+        if ind_w - pad_i * 2 >= 8 {
+            fill_round(
+                hdc,
+                &RECT {
+                    left: ind_x + pad_i,
+                    top: 3,
+                    right: ind_x + ind_w - pad_i - 2,
+                    bottom: 6,
+                },
+                ind_clr,
+                2,
+            );
+        }
 
-        let nx = bx0 + s.tabs.len() as i32 * tw;
+        let nx = new_tab_btn_x(&s.tabs, w, dpi);
+        let plus_w = sc(34, dpi);
         let nt_hov = s.hover_alpha(&HoverTarget::NewTab);
         if nt_hov > 0.01 {
             fill_round(
                 hdc,
-                &RECT { left: nx + 2, top: 6, right: nx + th_px - 4, bottom: th_px - 4 },
+                &RECT { left: nx + 2, top: 5, right: nx + plus_w - 2, bottom: th_px - 3 },
                 blend(th.tabs_bg, th.hover_bg, nt_hov),
                 10,
             );
@@ -204,9 +336,9 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         draw_icon(
             hdc,
             Icon::Plus,
-            nx + (th_px - 2) / 2,
+            nx + plus_w / 2,
             th_px / 2 + 1,
-            super::golden(sc(23, dpi)),
+            super::golden(sc(22, dpi)),
             th.icon,
         );
 
@@ -300,31 +432,69 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         let f_bd = blend(th.border, th.border_focus, ft);
         fill_round_border(hdc, &fr, f_bg, f_bd, if ft > 0.5 { 2 } else { 1 }, 17);
 
-        let url = s.tabs[s.active].url.clone();
-        let is_store_page = extstore::detect_store_target(&url).is_some();
-        let (badge_icon, badge_clr) = if s.tabs[s.active].status.starts_with("BLOCKED") {
-            (Icon::Shield, th.danger)
-        } else if url.starts_with("https://") {
-            (Icon::Lock, th.green)
-        } else if url.starts_with("lumen://") || s.tabs[s.active].is_new_tab() {
-            (Icon::Bolt, th.accent)
+        let tab_ref = &s.tabs[s.active];
+        let url = tab_ref.url.as_str();
+        let is_store_page = extstore::detect_store_target(url).is_some();
+        let (sb0, sb1, sb2, sb3) = shield_badge_rect(field_x, fy, fh, dpi);
+        let shield_hov = if s.shield_popup_open {
+            1.0
         } else {
-            (Icon::Globe, th.dim)
+            s.hover_alpha(&HoverTarget::Button(23))
         };
+        if shield_hov > 0.01 {
+            fill_round(
+                hdc,
+                &RECT { left: sb0, top: sb1, right: sb2, bottom: sb3 },
+                blend(f_bg, th.hover_bg, shield_hov),
+                13,
+            );
+        }
+        let (badge_icon, badge_clr, dot_clr) = if tab_ref.status.starts_with("BLOCKED") {
+            (Icon::ShieldAlert, th.danger, Some(th.danger))
+        } else if tab_ref.security_warning.is_some()
+            || tab_ref.shield_paused
+            || url.starts_with("http://")
+        {
+            (Icon::ShieldAlert, th.gold, Some(th.gold))
+        } else if url.starts_with("https://") {
+            (Icon::ShieldCheck, th.green, Some(th.green))
+        } else if url.starts_with("lumen://") || tab_ref.is_new_tab() {
+            (Icon::ShieldCheck, th.accent, None)
+        } else {
+            (Icon::Shield, th.dim, None)
+        };
+        let scx = (sb0 + sb2) / 2;
+        let scy = (sb1 + sb3) / 2;
         draw_icon(
             hdc,
             badge_icon,
-            field_x + sc(20, dpi),
-            fy + fh / 2,
-            super::golden(sc(24, dpi)),
+            scx,
+            scy,
+            super::golden(sc(25, dpi)),
             badge_clr,
         );
+        if let Some(dc) = dot_clr {
+            draw_status_dot(
+                hdc,
+                (scx + sc(6, dpi)) as f32,
+                (scy + sc(5, dpi)) as f32,
+                2.8,
+                dc,
+                f_bg,
+            );
+        }
 
         SelectObject(hdc, fonts.ui as *mut c_void);
-        let right_reserve_field = if is_store_page { sc(248, dpi) } else { sc(168, dpi) };
-        let url_text_w = (field_w - right_reserve_field).max(40);
+        let right_reserve_field = if is_store_page && field_w >= sc(280, dpi) {
+            sc(248, dpi)
+        } else if field_w >= sc(280, dpi) {
+            sc(168, dpi)
+        } else {
+            sc(110, dpi)
+        };
+        let url_text_w = (field_w - right_reserve_field).max(32);
         if s.url_focus && s.url_selected_all && !url.is_empty() {
-            let tw_url = text_width(hdc, &url).min(url_text_w);
+            let tw_url = text_width(hdc, url).min(url_text_w);
             fill_rect(
                 hdc,
                 &RECT {
@@ -336,18 +506,19 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 th.select_bg,
             );
         }
+        let mut ph_buf = [0u8; 64];
         let shown_url = if url.is_empty() {
-            if s.tabs[s.active].is_new_tab() {
+            if tab_ref.is_new_tab() {
                 let eng = crate::store::SEARCH_ENGINES
                     .get(s.settings.search_engine)
                     .unwrap_or(&crate::store::SEARCH_ENGINES[0])
                     .0;
-                format!("Search ({eng}) or enter URL…")
+                format_search_placeholder(&mut ph_buf, eng)
             } else {
-                "Search or enter URL…".to_string()
+                "Search or enter URL…"
             }
         } else {
-            url.clone()
+            url
         };
         text_at(
             hdc,
@@ -355,7 +526,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             fy + sc(3, dpi),
             url_text_w,
             fh - sc(6, dpi),
-            &shown_url,
+            shown_url,
             if url.is_empty() { th.dim } else { th.text },
             false,
         );
@@ -380,8 +551,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
         }
 
         SelectObject(hdc, fonts.ui_small as *mut c_void);
-        let tab_ref = &s.tabs[s.active];
-        if is_store_page {
+        if is_store_page && field_w >= sc(280, dpi) {
             let ir = RECT {
                 left: field_x + field_w - sc(196, dpi),
                 top: fy + sc(4, dpi),
@@ -410,11 +580,12 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 rgb(255, 255, 255),
                 true,
             );
-        } else if url.starts_with("http") && !tab_ref.loading {
+        } else if url.starts_with("http") && !tab_ref.loading && field_w >= sc(280, dpi) {
+            let mut ms_buf = [0u8; 32];
             let sp = if tab_ref.from_cache {
-                "0ms".to_string()
+                "0ms"
             } else {
-                format!("{}ms", tab_ref.last_fetch_ms)
+                fmt_suffix_u64(&mut ms_buf, tab_ref.last_fetch_ms, b"ms")
             };
             text_at(
                 hdc,
@@ -422,7 +593,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                 fy + sc(4, dpi),
                 sc(48, dpi),
                 fh - sc(8, dpi),
-                &sp,
+                sp,
                 if tab_ref.from_cache { th.green } else { th.dim },
                 true,
             );
@@ -538,13 +709,14 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             };
             fill_round(hdc, &bd, th.accent, 7);
             SelectObject(hdc, fonts.ui_small as *mut c_void);
+            let mut ext_num_buf = [0u8; 24];
             text_at(
                 hdc,
                 bd.left,
                 bd.top,
                 bd.right - bd.left,
                 bd.bottom - bd.top,
-                &ext_cnt.to_string(),
+                fmt_u64(&mut ext_num_buf, ext_cnt as u64),
                 rgb(18, 20, 24),
                 true,
             );
@@ -673,9 +845,17 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                     7,
                 );
             }
-            let b_host = host_of(&b.url).to_ascii_lowercase();
+            let b_host = host_slice(&b.url);
+            let mut bh_buf = [0u8; 128];
             let b_ico_y = bk_y + (top - bk_y - fav_sz) / 2;
-            if let Some(fav) = s.favicons.get(&b_host) {
+            let b_fav = if s.favicons.is_empty() {
+                None
+            } else if let Some(hl) = lower_host_stack(&mut bh_buf, b_host) {
+                s.favicons.get(hl)
+            } else {
+                None
+            };
+            if let Some(fav) = b_fav {
                 draw_bitmap_fit(hdc, fav, bx + sc(5, dpi), b_ico_y, fav_sz, fav_sz);
             } else {
                 fill_round(
@@ -686,7 +866,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
                         right: bx + sc(6, dpi) + sc(13, dpi),
                         bottom: b_ico_y + sc(15, dpi),
                     },
-                    favicon_color(&b_host),
+                    favicon_color(b_host),
                     5,
                 );
             }
@@ -755,18 +935,20 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             bk_ico_sz,
             ram_clr,
         );
-        let ram_lbl = if s.wv.is_booted() && s.ram_ws_mb > 0.1 {
-            format!("{:.0} MB", s.ram_ws_mb)
+        let mut ram_buf = [0u8; 32];
+        let ram_n = if s.wv.is_booted() && s.ram_ws_mb > 0.1 {
+            s.ram_ws_mb.round() as u64
         } else {
-            format!("{:.0} MB", s.ram_ws_mb.max(6.0))
+            s.ram_ws_mb.max(6.0).round() as u64
         };
+        let ram_lbl = fmt_suffix_u64(&mut ram_buf, ram_n, b" MB");
         text_at(
             hdc,
             ram_rect.left + sc(22, dpi),
             ram_rect.top,
             sc(64, dpi),
             ram_rect.bottom - ram_rect.top,
-            &ram_lbl,
+            ram_lbl,
             ram_clr,
             true,
         );
@@ -820,10 +1002,11 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             bk_ico_sz,
             th.accent,
         );
+        let mut store_buf = [0u8; 40];
         let ext_lbl = if ext_cnt > 0 {
-            format!("Store ({ext_cnt})")
+            fmt_prefix_suffix_u64(&mut store_buf, b"Store (", ext_cnt as u64, b")")
         } else {
-            "Store".into()
+            "Store"
         };
         text_at(
             hdc,
@@ -831,7 +1014,7 @@ pub unsafe fn paint_chrome(s: &State, hdc: HDC, w: i32, dpi: i32) {
             bk_y + 2,
             sc(66, dpi),
             top - bk_y - 4,
-            &ext_lbl,
+            ext_lbl,
             th.text,
             false,
         );

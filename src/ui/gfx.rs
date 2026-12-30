@@ -239,18 +239,17 @@ const fn colorref_to_opaque_bgra(clr: u32) -> u32 {
 }
 
 #[inline(always)]
-fn blend_argb_cov(dst: u32, src_argb: u32, cov: f32) -> u32 {
-    let sa = ((src_argb >> 24) as f32 * cov).round() as u32;
+fn blend_argb_u8(dst: u32, src_rgb: u32, sa: u32) -> u32 {
     if sa == 0 {
         return dst;
     }
     if sa >= 255 {
-        return 0xFF00_0000 | (src_argb & 0x00FF_FFFF);
+        return 0xFF00_0000 | src_rgb;
     }
     let inv = 255 - sa;
-    let sr = (src_argb >> 16) & 0xFF;
-    let sg = (src_argb >> 8) & 0xFF;
-    let sb = src_argb & 0xFF;
+    let sr = (src_rgb >> 16) & 0xFF;
+    let sg = (src_rgb >> 8) & 0xFF;
+    let sb = src_rgb & 0xFF;
     let dr = (dst >> 16) & 0xFF;
     let dg = (dst >> 8) & 0xFF;
     let db = dst & 0xFF;
@@ -258,6 +257,20 @@ fn blend_argb_cov(dst: u32, src_argb: u32, cov: f32) -> u32 {
     let gg = (sg * sa + dg * inv + 127) / 255;
     let bb = (sb * sa + db * inv + 127) / 255;
     0xFF00_0000 | (rr << 16) | (gg << 8) | bb
+}
+
+#[inline(always)]
+fn blend_argb_cov(dst: u32, src_argb: u32, cov: f32) -> u32 {
+    let base_a = src_argb >> 24;
+    if base_a == 0 || cov <= 0.002 {
+        return dst;
+    }
+    let sa = if cov >= 0.998 {
+        base_a
+    } else {
+        (base_a as f32 * cov + 0.5) as u32
+    };
+    blend_argb_u8(dst, src_argb & 0x00FF_FFFF, sa)
 }
 
 #[inline(always)]
@@ -313,9 +326,16 @@ fn dist_sq_pt_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 fn box_sdf(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - hx + r;
     let qy = (py - cy).abs() - hy + r;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+    if qx <= 0.0 && qy <= 0.0 {
+        return qx.max(qy) - r;
+    }
+    if qx <= 0.0 {
+        return qy - r;
+    }
+    if qy <= 0.0 {
+        return qx - r;
+    }
+    (qx * qx + qy * qy).sqrt() - r
 }
 
 /// Fast zero-handle direct framebuffer fill when `SURFACE` matches `hdc`.
@@ -353,6 +373,9 @@ pub unsafe fn round_rect_aa(
     }
     let has_fill = (fill_argb >> 24) > 0;
     let has_border = (border_argb >> 24) > 0 && border_w > 0.0;
+    if !has_fill && !has_border {
+        return true;
+    }
     let handled = unsafe {
         with_surface(hdc, |buf, sw, sh| {
             let hx = w * 0.5;
@@ -370,16 +393,19 @@ pub unsafe fn round_rect_aa(
             }
             let solid_fill_u32 = 0xFF00_0000 | (fill_argb & 0x00FF_FFFF);
             let is_opaque_fill = (fill_argb >> 24) == 255;
+            let fill_rgb = fill_argb & 0x00FF_FFFF;
+            let fill_a = fill_argb >> 24;
             let bw = if has_border { border_w } else { 0.0 };
-            let flat_x0 = (r.left + rr.ceil() as i32 + bw.ceil() as i32 + 1).max(x0);
-            let flat_x1 = (r.right - rr.ceil() as i32 - bw.ceil() as i32 - 1).min(x1);
-            let flat_y0 = (r.top + rr.ceil() as i32 + bw.ceil() as i32 + 1).max(y0);
-            let flat_y1 = (r.bottom - rr.ceil() as i32 - bw.ceil() as i32 - 1).min(y1);
+            let flat_inset = rr.ceil() as i32 + bw.ceil() as i32 + 1;
+            let flat_x0 = (r.left + flat_inset).max(x0);
+            let flat_x1 = (r.right - flat_inset).min(x1);
+            let flat_y0 = (r.top + flat_inset).max(y0);
+            let flat_y1 = (r.bottom - flat_inset).min(y1);
 
             for y in y0..y1 {
                 let row = (y as usize) * (sw as usize);
                 let in_flat_y = y >= flat_y0 && y < flat_y1 && flat_x0 < flat_x1;
-                if in_flat_y && has_fill {
+                if in_flat_y {
                     let py = y as f32 + 0.5;
                     for x in x0..flat_x0 {
                         paint_rr_px(
@@ -398,11 +424,13 @@ pub unsafe fn round_rect_aa(
                             bw,
                         );
                     }
-                    if is_opaque_fill {
-                        buf[row + flat_x0 as usize..row + flat_x1 as usize].fill(solid_fill_u32);
-                    } else {
-                        for px in &mut buf[row + flat_x0 as usize..row + flat_x1 as usize] {
-                            *px = blend_argb_cov(*px, fill_argb, 1.0);
+                    if has_fill {
+                        if is_opaque_fill {
+                            buf[row + flat_x0 as usize..row + flat_x1 as usize].fill(solid_fill_u32);
+                        } else {
+                            for px in &mut buf[row + flat_x0 as usize..row + flat_x1 as usize] {
+                                *px = blend_argb_u8(*px, fill_rgb, fill_a);
+                            }
                         }
                     }
                     for x in flat_x1..x1 {
@@ -509,15 +537,18 @@ fn paint_rr_px(
     bw: f32,
 ) {
     let d = box_sdf(px, py, cx, cy, hx, hy, rr);
-    if has_fill && d < 0.5 {
+    if d >= 0.5 {
+        return;
+    }
+    if has_fill {
         let cov = (0.5 - d).clamp(0.0, 1.0);
         *dst = blend_argb_cov(*dst, fill_argb, cov);
     }
-    if has_border && d < 0.5 && d > -(bw + 0.5) {
+    if has_border && d > -(bw + 0.5) {
         let outer = (0.5 - d).clamp(0.0, 1.0);
         let inner = (0.5 - (d + bw)).clamp(0.0, 1.0);
-        let bc = (outer - inner).clamp(0.0, 1.0);
-        if bc > 0.001 {
+        let bc = outer - inner;
+        if bc > 0.004 {
             *dst = blend_argb_cov(*dst, border_argb, bc);
         }
     }
@@ -549,32 +580,31 @@ pub unsafe fn drop_shadow_aa(hdc: HDC, r: &RECT, radius: f32) {
             let skip_y0 = (r.top + ir + 2).max(y0);
             let skip_y1 = (r.bottom - ir + 2).min(y1);
 
+            let shadow_px = |px_slot: &mut u32, fx: f32, py: f32| {
+                let d = box_sdf(fx, py, cx, cy, hx, hy, rr);
+                if d > 0.0 && d < 8.0 {
+                    let t = 1.0 - d * 0.125;
+                    let sa = (t * t * 56.1 + 0.5) as u32;
+                    if sa > 0 {
+                        *px_slot = blend_argb_u8(*px_slot, 0, sa);
+                    }
+                }
+            };
+
             for y in y0..y1 {
                 let row = (y as usize) * (sw as usize);
                 let py = y as f32 + 0.5;
                 let skip_mid = y >= skip_y0 && y < skip_y1 && skip_x0 < skip_x1;
                 if skip_mid {
                     for x in x0..skip_x0 {
-                        let d = box_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, rr);
-                        if d > 0.0 && d < 8.0 {
-                            let t = 1.0 - d * 0.125;
-                            buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], 0xFF00_0000, t * t * 0.22);
-                        }
+                        shadow_px(&mut buf[row + x as usize], x as f32 + 0.5, py);
                     }
                     for x in skip_x1..x1 {
-                        let d = box_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, rr);
-                        if d > 0.0 && d < 8.0 {
-                            let t = 1.0 - d * 0.125;
-                            buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], 0xFF00_0000, t * t * 0.22);
-                        }
+                        shadow_px(&mut buf[row + x as usize], x as f32 + 0.5, py);
                     }
                 } else {
                     for x in x0..x1 {
-                        let d = box_sdf(x as f32 + 0.5, py, cx, cy, hx, hy, rr);
-                        if d > 0.0 && d < 8.0 {
-                            let t = 1.0 - d * 0.125;
-                            buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], 0xFF00_0000, t * t * 0.22);
-                        }
+                        shadow_px(&mut buf[row + x as usize], x as f32 + 0.5, py);
                     }
                 }
             }
@@ -636,27 +666,79 @@ pub unsafe fn gradient_round_rect_aa(
             let y0 = (r.top - pad).max(0);
             let x1 = (r.right + pad).min(sw);
             let y1 = (r.bottom + pad).min(sh);
+            let flat_inset = rr.ceil() as i32 + (if has_border { border_w.ceil() as i32 } else { 0 }) + 1;
+            let flat_x0 = (r.left + flat_inset).max(x0);
+            let flat_x1 = (r.right - flat_inset).min(x1);
+            let flat_y0 = (r.top + flat_inset).max(y0);
+            let flat_y1 = (r.bottom - flat_inset).min(y1);
             for y in y0..y1 {
                 let py = y as f32 + 0.5;
                 let t = ((py - r.top as f32) / h).clamp(0.0, 1.0);
                 let fill = lerp_argb(top_argb, bot_argb, t);
                 let row = (y as usize) * (sw as usize);
-                for x in x0..x1 {
-                    paint_rr_px(
-                        &mut buf[row + x as usize],
-                        x as f32 + 0.5,
-                        py,
-                        cx,
-                        cy,
-                        hx,
-                        hy,
-                        rr,
-                        true,
-                        fill,
-                        has_border,
-                        border_argb,
-                        border_w,
-                    );
+                if y >= flat_y0 && y < flat_y1 && flat_x0 < flat_x1 {
+                    for x in x0..flat_x0 {
+                        paint_rr_px(
+                            &mut buf[row + x as usize],
+                            x as f32 + 0.5,
+                            py,
+                            cx,
+                            cy,
+                            hx,
+                            hy,
+                            rr,
+                            true,
+                            fill,
+                            has_border,
+                            border_argb,
+                            border_w,
+                        );
+                    }
+                    let fa = fill >> 24;
+                    if fa == 255 {
+                        buf[row + flat_x0 as usize..row + flat_x1 as usize]
+                            .fill(0xFF00_0000 | (fill & 0x00FF_FFFF));
+                    } else if fa > 0 {
+                        let frgb = fill & 0x00FF_FFFF;
+                        for px in &mut buf[row + flat_x0 as usize..row + flat_x1 as usize] {
+                            *px = blend_argb_u8(*px, frgb, fa);
+                        }
+                    }
+                    for x in flat_x1..x1 {
+                        paint_rr_px(
+                            &mut buf[row + x as usize],
+                            x as f32 + 0.5,
+                            py,
+                            cx,
+                            cy,
+                            hx,
+                            hy,
+                            rr,
+                            true,
+                            fill,
+                            has_border,
+                            border_argb,
+                            border_w,
+                        );
+                    }
+                } else {
+                    for x in x0..x1 {
+                        paint_rr_px(
+                            &mut buf[row + x as usize],
+                            x as f32 + 0.5,
+                            py,
+                            cx,
+                            cy,
+                            hx,
+                            hy,
+                            rr,
+                            true,
+                            fill,
+                            has_border,
+                            border_argb,
+                            border_w,
+                        );
+                    }
                 }
             }
         })
@@ -693,7 +775,11 @@ pub unsafe fn gradient_round_rect_aa(
 }
 
 pub unsafe fn draw_line_aa(hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, argb_clr: u32) {
+    if (argb_clr >> 24) == 0 {
+        return;
+    }
     let hw = (width * 0.5).max(0.45);
+    let max_d2 = (hw + 0.5) * (hw + 0.5);
     let handled = unsafe {
         with_surface(hdc, |buf, sw, sh| {
             let pad = hw + 1.5;
@@ -705,9 +791,9 @@ pub unsafe fn draw_line_aa(hdc: HDC, x1: f32, y1: f32, x2: f32, y2: f32, width: 
                 let row = (y as usize) * (sw as usize);
                 let py = y as f32 + 0.5;
                 for x in bx0..bx1 {
-                    let d = dist_sq_pt_seg(x as f32 + 0.5, py, x1, y1, x2, y2).sqrt() - hw;
-                    if d < 0.5 {
-                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let d2 = dist_sq_pt_seg(x as f32 + 0.5, py, x1, y1, x2, y2);
+                    if d2 < max_d2 {
+                        let cov = (0.5 - (d2.sqrt() - hw)).clamp(0.0, 1.0);
                         buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], argb_clr, cov);
                     }
                 }
@@ -812,9 +898,11 @@ pub unsafe fn draw_arc_aa(
 }
 
 pub unsafe fn fill_circle_aa(hdc: HDC, cx: f32, cy: f32, r: f32, argb_clr: u32) {
-    if r <= 0.5 {
+    if r <= 0.5 || (argb_clr >> 24) == 0 {
         return;
     }
+    let inner_r2 = (r - 0.5).max(0.0) * (r - 0.5).max(0.0);
+    let outer_r2 = (r + 0.5) * (r + 0.5);
     let handled = unsafe {
         with_surface(hdc, |buf, sw, sh| {
             let pad = r + 1.5;
@@ -825,11 +913,17 @@ pub unsafe fn fill_circle_aa(hdc: HDC, cx: f32, cy: f32, r: f32, argb_clr: u32) 
             for y in by0..by1 {
                 let row = (y as usize) * (sw as usize);
                 let dy = y as f32 + 0.5 - cy;
+                let dy2 = dy * dy;
                 for x in bx0..bx1 {
                     let dx = x as f32 + 0.5 - cx;
-                    let d = (dx * dx + dy * dy).sqrt() - r;
-                    if d < 0.5 {
-                        let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let d2 = dx * dx + dy2;
+                    if d2 >= outer_r2 {
+                        continue;
+                    }
+                    if d2 <= inner_r2 {
+                        buf[row + x as usize] = blend_argb_u8(buf[row + x as usize], argb_clr & 0x00FF_FFFF, argb_clr >> 24);
+                    } else {
+                        let cov = (0.5 - (d2.sqrt() - r)).clamp(0.0, 1.0);
                         buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], argb_clr, cov);
                     }
                 }
@@ -852,13 +946,17 @@ pub unsafe fn fill_circle_aa(hdc: HDC, cx: f32, cy: f32, r: f32, argb_clr: u32) 
 }
 
 pub unsafe fn stroke_circle_aa(hdc: HDC, cx: f32, cy: f32, r: f32, width: f32, argb_clr: u32) {
-    if r <= 0.5 {
+    if r <= 0.5 || (argb_clr >> 24) == 0 {
         return;
     }
     let hw = (width * 0.5).max(0.45);
+    let r_min = (r - hw - 0.5).max(0.0);
+    let r_max = r + hw + 0.5;
+    let r_min2 = r_min * r_min;
+    let r_max2 = r_max * r_max;
     let handled = unsafe {
         with_surface(hdc, |buf, sw, sh| {
-            let pad = r + hw + 1.5;
+            let pad = r_max + 1.0;
             let bx0 = (cx - pad).floor().max(0.0) as i32;
             let by0 = (cy - pad).floor().max(0.0) as i32;
             let bx1 = ((cx + pad).ceil() as i32).min(sw);
@@ -866,9 +964,14 @@ pub unsafe fn stroke_circle_aa(hdc: HDC, cx: f32, cy: f32, r: f32, width: f32, a
             for y in by0..by1 {
                 let row = (y as usize) * (sw as usize);
                 let dy = y as f32 + 0.5 - cy;
+                let dy2 = dy * dy;
                 for x in bx0..bx1 {
                     let dx = x as f32 + 0.5 - cx;
-                    let d = ((dx * dx + dy * dy).sqrt() - r).abs() - hw;
+                    let d2 = dx * dx + dy2;
+                    if d2 < r_min2 || d2 > r_max2 {
+                        continue;
+                    }
+                    let d = (d2.sqrt() - r).abs() - hw;
                     if d < 0.5 {
                         let cov = (0.5 - d).clamp(0.0, 1.0);
                         buf[row + x as usize] = blend_argb_cov(buf[row + x as usize], argb_clr, cov);

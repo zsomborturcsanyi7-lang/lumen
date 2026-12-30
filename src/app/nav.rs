@@ -1,7 +1,7 @@
 //! Navigation, search, form submission, keyboard shortcuts, and internal actions (`action:...`).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -20,6 +20,77 @@ use crate::webview::WebViewManager;
 use crate::{adblock, cache, clipboard, extstore, favicon, html, image, import, internal, memopt, net, search, security, store, ticket};
 
 use super::state::{ExtJobResult, FavMsg, FetchMsg, ImgMsg, State, Tab};
+
+pub fn push_toast(s: &mut State, msg: impl Into<String>, is_err: bool) {
+    s.push_toast(msg, is_err);
+}
+
+pub fn clamp_char_boundary(s: &str, mut pos: usize) -> usize {
+    pos = pos.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn count_query_params(url: &str) -> u32 {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    match without_frag.split_once('?') {
+        Some((_, q)) if !q.is_empty() => q.split('&').filter(|p| !p.is_empty()).count() as u32,
+        _ => 0,
+    }
+}
+
+fn downloads_dir() -> std::path::PathBuf {
+    let dir = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::json::app_dir)
+        .join("Downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn serialize_doc_html(doc: &Document, title: &str) -> String {
+    let mut out = String::from("<!doctype html><html><head><meta charset=\"utf-8\"><title>");
+    for c in title.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out.push_str("</title></head><body>\n");
+    for b in &doc.blocks {
+        let tag = match b.kind {
+            Kind::Heading(1) => "h1",
+            Kind::Heading(2) => "h2",
+            Kind::Heading(3) => "h3",
+            Kind::Heading(_) => "h4",
+            Kind::CodeBlock => "pre",
+            _ => "p",
+        };
+        out.push('<');
+        out.push_str(tag);
+        out.push('>');
+        for sp in &b.spans {
+            for c in sp.text.chars() {
+                match c {
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '&' => out.push_str("&amp;"),
+                    _ => out.push(c),
+                }
+            }
+        }
+        out.push_str("</");
+        out.push_str(tag);
+        out.push_str(">\n");
+    }
+    out.push_str("</body></html>\n");
+    out
+}
 
 pub fn request_favicon(s: &mut State, host: &str) {
     if std::env::var("LUMEN_NO_FAVICON").is_ok() {
@@ -217,13 +288,13 @@ pub fn build_omnibox(s: &mut State) {
         }
     }
 
-    for u in store::history().into_iter().rev() {
+    for u in s.history_cache.iter().rev() {
         if q.is_empty() || u.to_ascii_lowercase().contains(&ql) {
             if seen.insert(u.clone()) {
                 s.omni_suggestions.push(OmniSuggestion {
                     icon: Icon::HistoryClock,
                     label: u.clone(),
-                    url: u,
+                    url: u.clone(),
                 });
             }
         }
@@ -235,6 +306,8 @@ pub fn build_omnibox(s: &mut State) {
     if ql.starts_with("lumen") {
         for (lbl, u) in [
             ("Welcome Setup", "lumen://welcome"),
+            ("Security & Privacy", "lumen://security"),
+            ("Reading List", "lumen://reading"),
             ("Import", "lumen://import"),
             ("Extensions", "lumen://extensions"),
             ("Settings", "lumen://settings"),
@@ -326,7 +399,308 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         s.settings.adblock_enabled = !s.settings.adblock_enabled;
         s.wv.set_adblock(s.settings.adblock_enabled);
         store::save_settings(&s.settings);
+        push_toast(
+            s,
+            if s.settings.adblock_enabled {
+                "Ad & tracker shield enabled"
+            } else {
+                "Ad & tracker shield paused"
+            },
+            false,
+        );
         refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:toggle_strip_tracking" {
+        s.settings.strip_tracking = !s.settings.strip_tracking;
+        store::save_settings(&s.settings);
+        push_toast(
+            s,
+            if s.settings.strip_tracking {
+                "Tracking parameter stripper enabled"
+            } else {
+                "Tracking parameter stripper disabled"
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:toggle_homograph_guard" {
+        s.settings.homograph_guard = !s.settings.homograph_guard;
+        store::save_settings(&s.settings);
+        for i in 0..s.tabs.len() {
+            s.sync_tab_security(i);
+        }
+        push_toast(
+            s,
+            if s.settings.homograph_guard {
+                "Homograph phishing guard enabled"
+            } else {
+                "Homograph phishing guard disabled"
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:toggle_session_restore" {
+        s.settings.restore_session = !s.settings.restore_session;
+        if !s.settings.restore_session {
+            store::clear_session();
+        }
+        store::save_settings(&s.settings);
+        push_toast(
+            s,
+            if s.settings.restore_session {
+                "Session restore enabled"
+            } else {
+                "Session restore disabled"
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:toggle_compact_tabs" {
+        s.settings.compact_tabs = !s.settings.compact_tabs;
+        store::save_settings(&s.settings);
+        for t in &mut s.tabs {
+            t.layout_done = false;
+        }
+        let b = s.wv_bounds();
+        s.wv.set_bounds(b);
+        push_toast(
+            s,
+            if s.settings.compact_tabs {
+                "Compact tab bar enabled"
+            } else {
+                "Standard tab bar enabled"
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if let Some(rest) = action.strip_prefix("action:sleep_profile:") {
+        let (susp, disc, lbl) = match rest.trim() {
+            "0" => (6, 45, "Aggressive (6s / 45s)"),
+            "2" => (30, 120, "Relaxed (30s / 120s)"),
+            _ => (10, 60, "Balanced (10s / 60s)"),
+        };
+        s.settings.sleep_secs = susp;
+        s.settings.discard_secs = disc;
+        s.wv.set_sleep_timings(susp, disc);
+        store::save_settings(&s.settings);
+        push_toast(s, format!("Tab sleep profile: {lbl}"), false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:toggle_site_shield" || action.starts_with("action:toggle_site_shield:") {
+        let raw_host = action
+            .strip_prefix("action:toggle_site_shield:")
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_else(|| host_of(&s.tabs[s.active].final_url).trim().to_ascii_lowercase());
+        if raw_host.is_empty() || !raw_host.contains('.') {
+            push_toast(s, "No site host on this page", true);
+            return true;
+        }
+        let paused = if let Some(pos) = s.settings.shield_allowlist.iter().position(|x| x == &raw_host) {
+            s.settings.shield_allowlist.remove(pos);
+            false
+        } else {
+            s.settings.shield_allowlist.push(raw_host.clone());
+            true
+        };
+        s.wv.set_shield_disabled_hosts(&s.settings.shield_allowlist);
+        store::save_settings(&s.settings);
+        for i in 0..s.tabs.len() {
+            s.sync_tab_security(i);
+        }
+        push_toast(
+            s,
+            if paused {
+                format!("Shield paused on {raw_host}")
+            } else {
+                format!("Shield active on {raw_host}")
+            },
+            false,
+        );
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if let Some(h) = action.strip_prefix("action:remove_shield_allow:") {
+        let clean = h.trim().to_ascii_lowercase();
+        s.settings.shield_allowlist.retain(|x| x != &clean);
+        s.wv.set_shield_disabled_hosts(&s.settings.shield_allowlist);
+        store::save_settings(&s.settings);
+        for i in 0..s.tabs.len() {
+            s.sync_tab_security(i);
+        }
+        push_toast(s, format!("Shield re-enabled on {clean}"), false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:open_palette" {
+        let open = !s.palette_open;
+        s.close_overlays();
+        s.palette_open = open;
+        s.palette_query.clear();
+        s.palette_sel = 0;
+        if open {
+            s.url_focus = false;
+            s.focused_form = None;
+            s.ensure_history_loaded();
+            s.anim.on_palette_open();
+        }
+        return true;
+    }
+    if action == "action:open_shield" {
+        let open = !s.shield_popup_open;
+        s.close_overlays();
+        s.shield_popup_open = open;
+        if open {
+            s.anim.on_shield_open();
+        }
+        return true;
+    }
+    if action == "action:reading_add" {
+        let t = &s.tabs[s.active];
+        let u = if !t.final_url.is_empty() && t.final_url != "about:blank" {
+            t.final_url.clone()
+        } else {
+            t.url.clone()
+        };
+        if u.starts_with("http://") || u.starts_with("https://") {
+            let title = if t.title.trim().is_empty() {
+                host_of(&u)
+            } else {
+                t.title.clone()
+            };
+            store::add_reading_item(&title, &u);
+            push_toast(s, "Saved to Reading List", false);
+            refresh_internal_if_needed(s);
+        } else {
+            push_toast(s, "Only web pages can be added to Reading List", true);
+        }
+        return true;
+    }
+    if let Some(u) = action.strip_prefix("action:reading_del:") {
+        store::remove_reading_item(u);
+        push_toast(s, "Removed from Reading List", false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:reading_clear" {
+        store::clear_reading();
+        push_toast(s, "Reading List cleared", false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:save_page" {
+        let idx = s.active;
+        if s.tabs[idx].engine == EngineMode::Pro {
+            push_toast(s, "Pro page: use Ctrl+P / Save As inside the page", false);
+            return true;
+        }
+        let u = if !s.tabs[idx].final_url.is_empty() {
+            s.tabs[idx].final_url.clone()
+        } else {
+            s.tabs[idx].url.clone()
+        };
+        let html_body = if let Some(hit) = cache::get_page(&u) {
+            hit.body
+        } else {
+            serialize_doc_html(&s.tabs[idx].doc, &s.tabs[idx].title)
+        };
+        let save_url = if u.starts_with("http://") || u.starts_with("https://") {
+            if u.ends_with(".html") || u.ends_with(".htm") {
+                u.clone()
+            } else {
+                let h = host_of(&u);
+                let slug = if h.is_empty() { "page" } else { &h };
+                format!("https://{slug}/{slug}.html")
+            }
+        } else {
+            "https://local.lumen/saved_page.html".to_string()
+        };
+        match net::save_download(&save_url, html_body.as_bytes()) {
+            Ok((name, path)) => {
+                let kb = (html_body.len() / 1024).max(1);
+                store::add_download(&name, &path.to_string_lossy(), &u, kb);
+                push_toast(s, format!("Saved {name} to Downloads"), false);
+            }
+            Err(e) => {
+                push_toast(s, format!("Save failed: {e}"), true);
+            }
+        }
+        return true;
+    }
+    if action == "action:export_bookmarks" {
+        let out_path = downloads_dir().join("lumen_bookmarks.html");
+        match store::export_bookmarks_html(&out_path) {
+            Ok(n) => {
+                push_toast(s, format!("Exported {n} bookmarks to Downloads"), false);
+                s.tabs[s.active].status =
+                    format!("Exported {n} bookmarks to {}", out_path.to_string_lossy());
+            }
+            Err(e) => {
+                push_toast(s, format!("Bookmark export failed: {e}"), true);
+            }
+        }
+        return true;
+    }
+    if action == "action:toggle_pin_active" {
+        let idx = s.active;
+        let next = !s.tabs[idx].pinned;
+        s.tabs[idx].pinned = next;
+        let tid = s.tabs[idx].id;
+        let keep = s.tabs[idx].keep_awake || next;
+        s.wv.set_keep_awake(tid, keep);
+        sync_tab_pill_anim(s);
+        push_toast(
+            s,
+            if next { "Tab pinned" } else { "Tab unpinned" },
+            false,
+        );
+        return true;
+    }
+    if action == "action:toggle_mute_active" {
+        let idx = s.active;
+        let tid = s.tabs[idx].id;
+        let muted = if s.tabs[idx].engine == EngineMode::Pro {
+            s.wv.toggle_mute(tid).unwrap_or(!s.tabs[idx].muted)
+        } else {
+            !s.tabs[idx].muted
+        };
+        s.tabs[idx].muted = muted;
+        push_toast(s, if muted { "Tab muted" } else { "Tab unmuted" }, false);
+        return true;
+    }
+    if action == "action:duplicate_tab" {
+        let u = if s.tabs[s.active].is_new_tab() {
+            "about:blank".to_string()
+        } else {
+            s.tabs[s.active].url.clone()
+        };
+        new_tab_with_url(s, &u, true);
+        return true;
+    }
+    if action == "action:close_tabs_right" {
+        let a = s.active;
+        let to_close: Vec<usize> = ((a + 1)..s.tabs.len())
+            .filter(|&i| !s.tabs[i].pinned)
+            .rev()
+            .collect();
+        let closed = to_close.len();
+        for i in to_close {
+            close_tab(s, i);
+        }
+        if closed > 0 {
+            push_toast(s, format!("Closed {closed} tab(s) to the right"), false);
+        }
         return true;
     }
     if action == "action:toggle_sleep" {
@@ -372,6 +746,7 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         s.tabs[s.active].status = format!(
             "memory trimmed ({ws:.1} MB working set, {susp} background tabs suspended)"
         );
+        push_toast(s, format!("RAM trimmed ({ws:.1} MB WS)"), false);
         refresh_internal_if_needed(s);
         return true;
     }
@@ -473,7 +848,9 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
     }
     if action == "action:switch_to_pro" {
         let u = s.tabs[s.active].url.clone();
-        navigate_mode(s, &u, false, Some(EngineMode::Pro));
+        if u.starts_with("http://") || u.starts_with("https://") {
+            navigate_mode(s, &u, false, Some(EngineMode::Pro));
+        }
         return true;
     }
     if let Some(d) = action.strip_prefix("action:open_ext_ui:") {
@@ -536,16 +913,33 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         refresh_internal_if_needed(s);
         return true;
     }
-    if action == "action:clear_cache" {
+    if action == "action:clear_cookies" {
+        net::clear_cookies();
+        let pro_ok = s.wv.clear_browsing_cookies();
+        let msg = if pro_ok {
+            "All cookies cleared (Lite + Pro)"
+        } else {
+            "Lite cookies cleared (Pro engine not booted)"
+        };
+        s.tabs[s.active].status = msg.into();
+        push_toast(s, msg, false);
+        refresh_internal_if_needed(s);
+        return true;
+    }
+    if action == "action:clear_all_site_data" || action == "action:clear_cache" {
         cache::clear_all();
         net::clear_cookies();
+        let _ = s.wv.clear_browsing_cookies();
+        let _ = s.wv.clear_browsing_cache();
         s.prefetched.clear();
         s.tabs[s.active].status = "cache and cookies cleared".into();
+        push_toast(s, "Cache and cookies cleared", false);
         refresh_internal_if_needed(s);
         return true;
     }
     if action == "action:clear_history" {
-        store::clear_history();
+        s.clear_history_all();
+        push_toast(s, "Browsing history cleared", false);
         refresh_internal_if_needed(s);
         return true;
     }
@@ -600,7 +994,9 @@ pub fn navigate_full(
         Ok(t) => t,
         Err(e) => {
             s.tabs[s.active].status = format!("BLOCKED: {e}");
+            s.tabs[s.active].security_warning = Some(format!("BLOCKED: {e}"));
             s.blocked += 1;
+            push_toast(s, format!("Blocked unsafe URL: {e}"), true);
             s.sync_webview();
             unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
             return;
@@ -617,6 +1013,9 @@ pub fn navigate_full(
             }
             tab.engine = EngineMode::Lite;
             tab.discarded = false;
+            tab.shield_paused = false;
+            tab.trackers_stripped = 0;
+            tab.security_warning = None;
             tab.nav_gen += 1;
             tab.url.clear();
             tab.final_url = "about:blank".into();
@@ -649,6 +1048,9 @@ pub fn navigate_full(
             }
             tab.engine = EngineMode::Lite;
             tab.discarded = false;
+            tab.shield_paused = false;
+            tab.trackers_stripped = 0;
+            tab.security_warning = None;
             tab.nav_gen += 1;
             tab.url = full.clone();
             tab.final_url = full;
@@ -676,7 +1078,23 @@ pub fn navigate_full(
             s.sync_webview();
             unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
         }
-        security::Target::Web(url) => {
+        security::Target::Web(raw_url) => {
+            let (url, stripped_cnt) = if s.settings.strip_tracking {
+                let cleaned = security::strip_tracking_params(&raw_url);
+                let diff = if cleaned != raw_url {
+                    count_query_params(&raw_url).saturating_sub(count_query_params(&cleaned)).max(1)
+                } else {
+                    0
+                };
+                (cleaned, diff)
+            } else {
+                (raw_url, 0)
+            };
+            let h_fav = host_of(&url);
+            let h_clean = h_fav.trim().to_ascii_lowercase();
+            let homo_warn = s.settings.homograph_guard && security::is_suspicious_homograph(&h_clean);
+            let shield_paused = s.is_host_shield_paused(&h_clean);
+
             let use_pro = match forced_mode {
                 Some(EngineMode::Pro) => true,
                 Some(EngineMode::Lite) => false,
@@ -695,18 +1113,31 @@ pub fn navigate_full(
                 }
                 tab.nav_gen += 1;
                 tab.discarded = false;
+                tab.shield_paused = shield_paused;
+                tab.trackers_stripped = stripped_cnt;
+                tab.security_warning = if homo_warn {
+                    Some(format!("Suspicious look-alike domain (IDN homograph): {h_clean}"))
+                } else {
+                    None
+                };
                 tab.url = url.clone();
                 tab.final_url = url.clone();
                 tab.loading = true;
                 tab.load_started = Instant::now();
                 tab.from_cache = false;
             }
+            if stripped_cnt > 0 {
+                s.tracking_stripped += stripped_cnt as u64;
+            }
+            if homo_warn {
+                s.homograph_blocked += 1;
+                push_toast(s, format!("Warning: look-alike domain {h_clean}"), true);
+            }
             s.navs += 1;
             s.url_focus = false;
             s.url_selected_all = false;
             s.caret_pos = url.len();
-            store::add_history(&url);
-            let h_fav = host_of(&url);
+            s.record_history(&url);
             request_favicon(s, &h_fav);
 
             if use_pro {
@@ -882,23 +1313,28 @@ pub fn apply_page_response(s: &mut State, tab_id: u64, nav_gen: u64, resp: net::
         status.push_str(&format!(" · {title}"));
     }
 
-    let t = &mut s.tabs[tab_idx];
-    t.final_url = resp.final_url;
-    t.loading = false;
-    t.last_fetch_ms = resp.elapsed_ms;
-    t.from_cache = resp.from_cache;
-    t.doc = doc;
-    t.form_values = fvals;
-    t.status = status;
-    t.title = title;
-    t.lines.clear();
-    t.layout_done = false;
+    let final_h = {
+        let t = &mut s.tabs[tab_idx];
+        t.final_url = resp.final_url;
+        t.loading = false;
+        t.last_fetch_ms = resp.elapsed_ms;
+        t.from_cache = resp.from_cache;
+        t.doc = doc;
+        t.form_values = fvals;
+        t.status = status;
+        t.title = title;
+        t.lines.clear();
+        t.layout_done = false;
+        host_of(&t.final_url)
+    };
+    s.sync_tab_security(tab_idx);
+    request_favicon(s, &final_h);
 
     if !resp.raw_bytes.is_empty() && !img_urls.is_empty() {
         if let Some(dec) =
             image::decode_to_bitmap(&resp.raw_bytes, 660, 440, to_argb(s.theme.main_bg))
         {
-            t.images.insert(img_urls[0].clone(), dec);
+            s.tabs[tab_idx].images.insert(img_urls[0].clone(), dec);
         }
         return;
     }
@@ -1116,24 +1552,26 @@ fn open_mailto_shell(hwnd: HWND, uri: &str) {
         *const u16,
         i32,
     ) -> isize;
+    static SHELL_EXEC: OnceLock<Option<usize>> = OnceLock::new();
     if !uri.starts_with("mailto:") {
         return;
     }
-    unsafe {
+    let Some(addr) = *SHELL_EXEC.get_or_init(|| unsafe {
         let lib_w = wide("shell32.dll");
         let h = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(lib_w.as_ptr());
         if h.is_null() {
-            return;
+            return None;
         }
-        if let Some(p) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
-            h,
-            b"ShellExecuteW\0".as_ptr(),
-        ) {
-            let f: FnShellExecuteW = std::mem::transmute(p);
-            let op = wide("open");
-            let file = wide(uri);
-            let _ = f(hwnd, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
-        }
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(h, b"ShellExecuteW\0".as_ptr())
+            .map(|p| p as usize)
+    }) else {
+        return;
+    };
+    unsafe {
+        let f: FnShellExecuteW = std::mem::transmute(addr);
+        let op = wide("open");
+        let file = wide(uri);
+        let _ = f(hwnd, op.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
     }
 }
 
@@ -1248,7 +1686,8 @@ fn focus_url_for_new_tab(s: &mut State) {
     s.focused_form = None;
     s.find_active = false;
     s.close_overlays();
-    build_omnibox(s);
+    // Keep New Tab emblem clean until the user types or clicks the address bar.
+    s.omni_suggestions.clear();
     s.focus_host_window();
 }
 
@@ -1304,17 +1743,64 @@ pub fn close_tab(s: &mut State, idx: usize) {
         }
     }
     s.tabs.remove(idx);
-    if s.active >= s.tabs.len() {
+    if idx < s.active {
+        s.active -= 1;
+    } else if s.active >= s.tabs.len() {
         s.active = s.tabs.len() - 1;
     }
     if s.tabs[s.active].is_new_tab() && s.tabs[s.active].url.is_empty() {
         focus_url_for_new_tab(s);
     } else {
         s.url_focus = false;
+        if s.tabs[s.active].engine == EngineMode::Lite {
+            s.focus_host_window();
+        }
     }
     sync_tab_pill_anim(s);
     s.sync_webview();
     unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+}
+
+pub fn reload_tab(s: &mut State, idx: usize, hard: bool) {
+    let Some(tab) = s.tabs.get(idx) else {
+        return;
+    };
+    let tid = tab.id;
+    if tab.engine == EngineMode::Pro {
+        s.wv.reload(tid);
+        if hard {
+            push_toast(s, "Reloaded tab", false);
+        }
+        return;
+    }
+    let u = tab.url.clone();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        if idx == s.active {
+            navigate_full(s, &u, false, false, None, None);
+        }
+        return;
+    }
+    let nav_gen = {
+        let t = &mut s.tabs[idx];
+        t.nav_gen += 1;
+        t.loading = true;
+        t.load_started = Instant::now();
+        t.status = if hard { "hard reloading…" } else { "reloading…" }.into();
+        t.nav_gen
+    };
+    let tx = s.tx.clone();
+    std::thread::spawn(move || {
+        let r = net::fetch_page(&u, !hard, None);
+        let _ = tx.send(FetchMsg {
+            tab_id: tid,
+            nav_gen,
+            result: r,
+        });
+        net::notify_ui();
+    });
+    if idx == s.active {
+        unsafe { InvalidateRect(s.hwnd, std::ptr::null(), 0) };
+    }
 }
 
 pub fn reopen_closed_tab(s: &mut State) {
@@ -1419,15 +1905,35 @@ pub fn handle_shortcut(
     let url = s.tabs[s.active].url.clone();
     if ctrl {
         match vk {
+            0x50 if shift => {
+                handle_action(s, "action:open_palette");
+            }
+            0x20 if !alt => {
+                handle_action(s, "action:open_palette");
+            }
+            0x44 if shift => {
+                handle_action(s, "action:reading_add");
+            }
+            0x53 if !shift => {
+                handle_action(s, "action:save_page");
+            }
+            0x4D if !shift => {
+                handle_action(s, "action:toggle_mute_active");
+            }
             0x54 if shift => reopen_closed_tab(s),
             0x45 if shift => toggle_active_engine(s),
             0x49 if shift => open_devtools_for_active(s),
             0x54 => new_tab(s),
             0x57 => {
                 let a = s.active;
-                close_tab(s, a);
+                if s.tabs[a].pinned {
+                    push_toast(s, "Pinned tab protected — unpin to close", true);
+                } else {
+                    close_tab(s, a);
+                }
             }
             0x4C | 0x4B => {
+                s.ensure_history_loaded();
                 s.url_focus = true;
                 s.url_selected_all = !s.tabs[s.active].url.is_empty();
                 s.focused_form = None;
@@ -1438,12 +1944,8 @@ pub fn handle_shortcut(
                 s.sync_webview();
             }
             0x52 => {
-                if s.tabs[s.active].engine == EngineMode::Pro {
-                    let tid = s.tabs[s.active].id;
-                    s.wv.reload(tid);
-                } else {
-                    navigate_full(s, &url, false, false, None, None);
-                }
+                let a = s.active;
+                reload_tab(s, a, shift);
             }
             0x46 => {
                 s.find_active = true;
@@ -1514,7 +2016,7 @@ pub fn handle_shortcut(
                             s.url_selected_all = false;
                         }
                         let u = &mut s.tabs[s.active].url;
-                        let cp = s.caret_pos.min(u.len());
+                        let cp = clamp_char_boundary(u, s.caret_pos);
                         u.insert_str(cp, &clean);
                         s.caret_pos = cp + clean.len();
                         build_omnibox(s);
@@ -1526,12 +2028,21 @@ pub fn handle_shortcut(
                             .push_str(&clean);
                     } else if s.tabs[s.active].url == "lumen://ticket" {
                         match s.ticket.active_field {
-                            0 => s.ticket.title.push_str(&clean),
-                            1 => s.ticket.description.push_str(&clean),
-                            2 => s.ticket.from_email.push_str(&clean),
+                            0 if s.ticket.title.len() + clean.len() <= 120 => {
+                                s.ticket.title.push_str(&clean)
+                            }
+                            1 if s.ticket.description.len() + clean.len() <= 1500 => {
+                                s.ticket.description.push_str(&clean)
+                            }
+                            2 if s.ticket.from_email.len() + clean.len() <= 120 => {
+                                s.ticket.from_email.push_str(&clean)
+                            }
                             3 => {
-                                let digits: String =
-                                    clean.chars().filter(|c| c.is_ascii_digit()).collect();
+                                let digits: String = clean
+                                    .chars()
+                                    .filter(|c| c.is_ascii_digit())
+                                    .take(6usize.saturating_sub(s.ticket.math_answer.len()))
+                                    .collect();
                                 s.ticket.math_answer.push_str(&digits);
                             }
                             _ => {}
@@ -1589,6 +2100,38 @@ pub fn handle_shortcut(
                     s.sync_webview();
                 }
             }
+            0x25 if shift && !s.url_focus => {
+                let n = s.tabs.len();
+                if n > 1 {
+                    s.active = (s.active + n - 1) % n;
+                    if s.tabs[s.active].is_new_tab() && s.tabs[s.active].url.is_empty() {
+                        focus_url_for_new_tab(s);
+                    } else {
+                        s.url_focus = false;
+                        if s.tabs[s.active].engine == EngineMode::Lite {
+                            s.focus_host_window();
+                        }
+                    }
+                    sync_tab_pill_anim(s);
+                    s.sync_webview();
+                }
+            }
+            0x27 if shift && !s.url_focus => {
+                let n = s.tabs.len();
+                if n > 1 {
+                    s.active = (s.active + 1) % n;
+                    if s.tabs[s.active].is_new_tab() && s.tabs[s.active].url.is_empty() {
+                        focus_url_for_new_tab(s);
+                    } else {
+                        s.url_focus = false;
+                        if s.tabs[s.active].engine == EngineMode::Lite {
+                            s.focus_host_window();
+                        }
+                    }
+                    sync_tab_pill_anim(s);
+                    s.sync_webview();
+                }
+            }
             0x31..=0x39 => {
                 let i = (vk - 0x31) as usize;
                 if i < s.tabs.len() {
@@ -1597,6 +2140,9 @@ pub fn handle_shortcut(
                         focus_url_for_new_tab(s);
                     } else {
                         s.url_focus = false;
+                        if s.tabs[s.active].engine == EngineMode::Lite {
+                            s.focus_host_window();
+                        }
                     }
                     sync_tab_pill_anim(s);
                     s.sync_webview();
@@ -1610,7 +2156,24 @@ pub fn handle_shortcut(
         match vk {
             0x25 => go_history(s, -1),
             0x27 => go_history(s, 1),
+            0x31..=0x39 => {
+                let i = (vk - 0x31) as usize;
+                if i < s.tabs.len() {
+                    s.active = i;
+                    if s.tabs[s.active].is_new_tab() && s.tabs[s.active].url.is_empty() {
+                        focus_url_for_new_tab(s);
+                    } else {
+                        s.url_focus = false;
+                        if s.tabs[s.active].engine == EngineMode::Lite {
+                            s.focus_host_window();
+                        }
+                    }
+                    sync_tab_pill_anim(s);
+                    s.sync_webview();
+                }
+            }
             0x44 => {
+                s.ensure_history_loaded();
                 s.url_focus = true;
                 s.url_selected_all = !s.tabs[s.active].url.is_empty();
                 s.caret_pos = s.tabs[s.active].url.len();
@@ -1642,6 +2205,7 @@ pub fn handle_shortcut(
             }
         }
         0x75 => {
+            s.ensure_history_loaded();
             s.url_focus = true;
             s.url_selected_all = !s.tabs[s.active].url.is_empty();
             s.focused_form = None;
