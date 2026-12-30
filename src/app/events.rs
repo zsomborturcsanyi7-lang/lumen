@@ -564,6 +564,36 @@ fn on_mouse_move(s: &mut State, hwnd: HWND, lparam: LPARAM) {
         let old = std::mem::replace(&mut s.hover, new_hover.clone());
         match next_hover_url {
             Some(u) if u.starts_with("http://") || u.starts_with("https://") => {
+                if !s.private_mode
+                    && !s.tabs.get(s.active).is_some_and(|t| t.private)
+                    && crate::security::is_safe_webview_nav(&u, false)
+                {
+                    if let Some(host) = crate::adblock::host_from_url(&u) {
+                        if !crate::security::is_known_threat_host(&host) && host.contains('.') {
+                            static LAST_DNS: std::sync::OnceLock<std::sync::Mutex<(String, Instant)>> =
+                                std::sync::OnceLock::new();
+                            let lock = LAST_DNS.get_or_init(|| {
+                                std::sync::Mutex::new((String::new(), Instant::now()))
+                            });
+                            let should_warm = lock.lock().ok().is_some_and(|mut g| {
+                                if g.0 != host || g.1.elapsed() >= Duration::from_secs(30) {
+                                    g.0 = host.clone();
+                                    g.1 = Instant::now();
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            if should_warm {
+                                let port = if u.starts_with("http://") { 80u16 } else { 443u16 };
+                                std::thread::spawn(move || {
+                                    use std::net::ToSocketAddrs;
+                                    let _ = (host.as_str(), port).to_socket_addrs();
+                                });
+                            }
+                        }
+                    }
+                }
                 s.hover_url = Some(u);
                 s.hover_since = Some(Instant::now());
             }

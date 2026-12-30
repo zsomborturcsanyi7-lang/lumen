@@ -454,8 +454,8 @@ fn build_browser_args_for_preset(
              --force-gpu-mem-discardable-limit-mb=32 \
              --num-raster-threads=2 \
              --blink-settings=primaryFontCacheSize=131072,inactiveFontCacheSize=65536 \
-             --disk-cache-size=67108864 \
-             --media-cache-size=33554432 \
+             --disk-cache-size=268435456 \
+             --media-cache-size=67108864 \
              --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer \
              --disable-features={COMMON_DISABLE_FEATURES} \
              {COMMON_TAIL}"
@@ -2990,8 +2990,8 @@ mod tests {
         assert!(hf.contains("--in-process-gpu"));
         assert!(!hf.contains("--disable-gpu-shader-disk-cache"));
         assert!(!hf.contains("PartitionAllocEventuallyZeroFreedMemory"));
-        assert!(hf.contains("--disk-cache-size=67108864"));
-        assert!(hf.contains("--media-cache-size=33554432"));
+        assert!(hf.contains("--disk-cache-size=268435456"));
+        assert!(hf.contains("--media-cache-size=67108864"));
         assert!(hf.contains("PrivacySandboxSettings4"));
         assert!(hf.contains("--no-service-autorun"));
         assert!(!hf.contains("--optimize-for-size"));
