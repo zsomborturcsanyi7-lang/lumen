@@ -2700,7 +2700,11 @@ impl WebViewManager {
             w!("{\"level\":\"moderate\"}")
         };
         for (id, t) in &self.tabs {
-            if t.keep_awake || t.suspended || (!include_active && self.active_tab == Some(*id)) {
+            if t.keep_awake
+                || t.playing_audio
+                || t.suspended
+                || (!include_active && self.active_tab == Some(*id))
+            {
                 continue;
             }
             unsafe {
@@ -2757,7 +2761,7 @@ impl WebViewManager {
             }
         }
         let known = self.pro_process_pids();
-        memopt::adaptive_compress_with_roles(
+        memopt::compress_on_pressure(
             self.has_any_keep_awake() || relief_mode,
             known.as_deref(),
         )

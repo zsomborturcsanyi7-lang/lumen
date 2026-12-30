@@ -2305,26 +2305,31 @@ fn on_timer(s: &mut State, hwnd: HWND) {
             s.ram_procs = procs;
             let in_relief = s.oom_guard.in_relief(Instant::now());
             let any_loading = s.tabs.iter().any(|t| t.loading);
-            let idle_10s = s
+            let settled_2s = s
                 .last_nav_done
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
-            // Never thrash active tab working set on load; trim only under real pressure or idle > 10s.
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+            let first_settle = settled_2s
+                && s.last_nav_done.is_some_and(|n| s.last_rt_trim < n);
+            // Compact cold pages & free dead V8 garbage cleanly once settled (never mid-load!),
+            // then every 12s if Task Manager PrivWS > 110 MB, or immediately under OS pressure.
             let should_trim = pressure
                 || (s.settings.realtime_compress
                     && !any_loading
-                    && idle_10s
-                    && ws > 300.0
-                    && s.last_rt_trim.elapsed() >= Duration::from_secs(10));
+                    && ws > 110.0
+                    && (first_settle
+                        || (settled_2s
+                            && s.last_rt_trim.elapsed() >= Duration::from_secs(12))));
             if should_trim {
                 s.last_rt_trim = Instant::now();
                 let need_cdp = (pressure
                     && !in_relief
                     && s.last_cdp_purge.elapsed() >= Duration::from_secs(15))
                     || (!in_relief
-                        && ws > 350.0
-                        && s.last_cdp_purge.elapsed() >= Duration::from_secs(30));
+                        && ws > 140.0
+                        && (first_settle
+                            || s.last_cdp_purge.elapsed() >= Duration::from_secs(20)));
                 if need_cdp {
-                    s.cdp_purges += s.wv.cdp_purge_memory(false, false) as u64;
+                    s.cdp_purges += s.wv.cdp_purge_memory(false, true) as u64;
                     s.last_cdp_purge = Instant::now();
                 }
                 let (_, eco) = s.wv.apply_realtime_compression(in_relief);
