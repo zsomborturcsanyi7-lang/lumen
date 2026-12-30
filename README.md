@@ -1,29 +1,29 @@
 # Lumen
 
-A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first WebView2** rendering engine (strict Site Isolation + in-process GPU tuning), targeted zero-IPC ad/tracker filtering, real-time memory compression, a built-in Security & Privacy Shield, and Chrome & Firefox extension support.
+A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first WebView2** rendering engine (strict Site Isolation + in-process GPU tuning), zero-buffer CDP ad/tracker blocking, adaptive memory management, a built-in Security & Privacy Shield, and Chrome & Firefox extension support.
 
 ---
 
 ## Key Features
 
 - **Pro-First Hybrid Engine (`Pro` default / optional `Lite`)**
-  - **Pro engine (default for websites):** Embedded Windows WebView2 runtime tuned with **`hybrid_fast`** (`--site-per-process`, `StrictOriginIsolation`, `--in-process-gpu`, `--renderer-process-limit=2`, `--js-flags="--memory-reducer"`, `16 / 8 MB` disk/media caches, `2` raster threads, `--disable-gpu-shader-disk-cache`, `PartitionAllocEventuallyZeroFreedMemory`, `5 s / 30 s` background tab sleep), **navigate-first** controller boot (DNS/TLS/GET overlaps setup), **targeted `AddWebResourceRequestedFilter` globs** (~95%+ of site requests stay 100% in Chromium C++ with zero COM IPC), and **lazy extension runtime loading** (enabled only when extensions are installed). Full compatibility across YouTube, Spotify/DRM media, Twitch, Google sign-in, CAPTCHA/Turnstile, and DevTools (`F12`).
-  - **Lite engine (instant New Tab & optional fallback):** Pure Win32 GDI + WinHTTP renderer powering instant New Tab (`about:blank`, `8.9 MB` WS / `15.0 MB` private), built-in `lumen://` pages, and an optional low-RAM reading fallback toggled per tab (`Ctrl+Shift+E` / URL bar) or in `lumen://settings` (`Full Pro`, `Smart Hybrid`, `Lite Mode`).
+  - **Pro engine (default for websites):** Embedded Windows WebView2 runtime tuned with **`hybrid_fast`** (`--site-per-process`, `StrictOriginIsolation`, `--in-process-gpu`, `--renderer-process-limit=2`, `--js-flags="--memory-reducer"`, `64 / 32 MB` disk/media caches, GPU shader disk cache enabled, `2` raster threads, `PartitionAllocMemoryReclaimer`, `--no-service-autorun`, dead Edge/PrivacySandbox feature disables, `5 s / 30 s` background tab sleep, Fluent overlay scrollbars, custom crash reporting), **T=0 environment + OS DNS pre-warm**, **navigate-first** controller boot, **zero-buffer CDP `Network.setBlockedURLs`** (2 IPC calls vs 245, `0 B` response buffers), and **lazy extension runtime loading** (enabled only when extensions are installed). Full compatibility across YouTube, Spotify/DRM media, Twitch, Google sign-in, CAPTCHA/Turnstile, and DevTools (`F12`).
+  - **Lite engine (instant New Tab & optional fallback):** Pure Win32 GDI + WinHTTP renderer powering instant New Tab (`about:blank`, `8.9 MB` WS / `14.9 MB` private), built-in `lumen://` pages, and an optional low-RAM reading fallback toggled per tab (`Ctrl+Shift+E` / URL bar) or in `lumen://settings` (`Full Pro`, `Smart Hybrid`, `Lite Mode`).
 - **Command Palette, Productivity & Tab Management**
   - **Command Palette (`Ctrl+Shift+P` / `Ctrl+Space`):** Centered fuzzy-searchable launcher over actions, open tabs, bookmarks, history, and `lumen://` pages.
   - **Pinned Tabs & Tab Audio/Mute:** Right-click to pin/unpin (compact icon-only pills protected from `Ctrl+W`, close-others/close-right, and idle discard); interactive tab mute button (`Ctrl+M` or right-click).
   - **Reading List (`Ctrl+Shift+D`, `lumen://reading`):** Save articles locally and manage them from a dedicated built-in page.
-  - **Session Restore, Compact Tab Bar & Bookmark HTML Export:** Optional restart session restore, compact `30px` tab strip, save page HTML (`Ctrl+S` with Mark-of-the-Web), Netscape HTML bookmark export, and smooth toast notifications.
+  - **Session Restore, Compact Tab Bar & Bookmark HTML Export:** Optional restart session restore, compact `30px` tab strip, save page HTML (`Ctrl+S` with Mark-of-the-Web), collision-numbered Netscape HTML bookmark export, and smooth toast notifications.
 - **First-Run Setup & 5 Accent Themes**
   - Guided 3-step onboarding (`lumen://welcome`) with **Dark Obsidian** and **Frosted Light** modes, **5 accent colors**, search engine selection, and optional Chrome/Edge import.
 - **Low-Memory Design & OOM Fault-Tolerance**
-  - Post-load adaptive working-set trimming, background tab suspension (`5 s`) and discard (`30 s`), EcoQoS (`SetProcessInformation`), CDP cache/GC purges on background tabs, lazy history caching, `500 ms` idle timer (`1000 ms` minimized), minimized `Backbuffer` freeing, dirty-rect caret repainting, and `ProcessFailed` OOM/browser-exit recovery with crash-loop guard.
+  - Role-aware WebView2 process inspection (`ICoreWebView2Environment13::GetProcessExtendedInfos` fallback-safe cache), pressure-gated working-set trimming (avoids active-tab page-fault sawtooths), background tab suspension (`5 s`) and discard (`30 s`), EcoQoS (`SetProcessInformation`), lazy history caching, `500 ms` idle timer (`1000 ms` minimized), minimized `Backbuffer` freeing, dirty-rect caret repainting, opt-in warm standby controller (`+` hover or `LUMEN_STANDBY_CONTROLLER=1`), and `ProcessFailed` OOM/browser-exit recovery with crash-loop guard.
   - Verified **Pro + Site Isolation** measurements vs Google Chrome and Microsoft Edge ([BENCHMARKS.md](BENCHMARKS.md)):
-    - **`example.com`:** `32.8 MB` settled WS (`131.7 MB` priv, `6` procs) vs Chrome `719.4 / 294.6 MB` (`16` procs) & Edge `950.9 / 442.5 MB` (`19` procs); `691 ms` cold load vs `781 / 976 ms`.
-    - **`Wikipedia`:** `46.4 MB` settled WS (`204.8 MB` priv, `6` procs) vs Chrome `774.1 / 382.3 MB` & Edge `997.3 / 489.1 MB`; `1133 ms` cold load vs `2695 / 1594 ms`.
-    - **`YouTube`:** `38.6 MB` settled WS (`414.5 MB` priv, `8` procs) vs Chrome `1044.8 / 563.6 MB` & Edge `1354.0 / 790.5 MB`; `2087 ms` cold load vs `3955 / 5367 ms`.
-    - **3-Tab Multi-Tab (`Wikipedia + example.com + YouTube`):** `109.5 MB` settled WS (`413.7 MB` priv, `10` procs) vs Chrome `1204.9 / 637.0 MB` & Edge `1421.1 / 767.0 MB`.
-    - **Standalone binary:** **`1.01 MB`** (`1,059,328` bytes), `58–67 ms` cold window launch (`8.5–11.5×` faster). *(Optional Lite New Tab: `8.9 MB` WS / `15.0 MB` priv.)*
+    - **`example.com`:** `133.8 MB` priv / `338.3 MB` WS (`6` procs, `2.36 s` CPU) vs Chrome `288.4 / 712.1 MB` (`16` procs) & Edge `429.4 / 946.7 MB` (`19` procs); `682 ms` cold load vs `635 / 821 ms`.
+    - **`Wikipedia`:** `204.6 MB` priv / `425.2 MB` WS (`6` procs, `4.19 s` CPU) vs Chrome `383.0 / 775.0 MB` & Edge `480.6 / 999.0 MB`; `1149 ms` cold load (`1043 ms` warm) vs `1448 / 1534 ms`.
+    - **`YouTube`:** `436.9 MB` priv / `730.9 MB` WS (`8` procs, `9.59 s` CPU) vs Chrome `557.1 / 1037.9 MB` & Edge `808.6 / 1365.4 MB`; `2014 ms` cold load (`1952 ms` warm) vs `9199 / 4325 ms`.
+    - **3-Tab Multi-Tab (`Wikipedia + example.com + YouTube`):** `457.9 MB` priv / `826.7 MB` WS (`10` procs, `11.23 s` CPU) vs Chrome `636.2 / 1203.3 MB` & Edge `767.6 / 1420.1 MB`.
+    - **Standalone binary:** **`1.03 MB`** (`1,075,200` bytes), `66–92 ms` cold window launch (`5.5–8.4×` faster). *(Optional Lite New Tab: `8.9 MB` WS / `14.9 MB` priv.)*
 - **Extensions (Chrome MV2/MV3 & Firefox Add-ons)**
   - One-click download & install from the Chrome Web Store and Firefox Add-ons (AMO), or load unpacked extensions from disk. (When extensions were lazily disabled at WebView2 boot on a clean profile, installing one prompts a restart to activate.)
   - Origin-locked extension popup/options host window (`chrome-extension://`) and bundled optional **LumenBooster** MV3 starter extension (`action:install_sample_ext`).
@@ -58,13 +58,13 @@ A lightweight, high-DPI Windows web browser written in Rust with a **Pro-first W
 ## Architecture (`src/`)
 
 - `.cargo/config.toml` — Windows MSVC exploit mitigation flags (CFG, ASLR, DEP, `DEPENDENTLOADFLAG:0x800`).
-- `src/main.rs` — Entry point, Win32 hardening, startup trim, lazy history/warmup loading, `LUMEN_PRO_EXTRA_TABS`, and message loop.
-- `src/app/` — State (`state.rs`), navigation/actions/shortcuts (`nav.rs`), and Win32 message/input dispatch (`events.rs`, including `LUMEN_OFFSCREEN=1` & `LUMEN_QUIET=1`).
+- `src/main.rs` — Entry point, Win32 hardening, `T=0` WebView2 env + OS DNS pre-warm, startup trim, lazy history/warmup loading, `LUMEN_PRO_EXTRA_TABS`, and message loop.
+- `src/app/` — State (`state.rs`), navigation/actions/shortcuts (`nav.rs`), and Win32 message/input dispatch (`events.rs`, including `LUMEN_OFFSCREEN=1` & `LUMEN_QUIET=1`, pressure-gated memory management, and lazy standby hook).
 - `src/ui/` — Title bar/toolbar/shield pill (`chrome.rs`), floating Command Palette/Shield popup/toast (`popups.rs`), New Tab & Lite document view (`page.rs`), onboarding & bug-ticket UI (`wizard.rs`), anti-aliased GDI+ helpers (`gfx.rs`), spring animations (`anim.rs`), vector icons (`icons.rs`), hit-testing & fuzzy palette (`hit.rs`), and dirty-rect buffered painting (`mod.rs`).
 - `src/html/` — Zero-copy stack-tagged HTML parser (`mod.rs`) and CSS/entity helpers (`css.rs`).
-- `src/webview/` — Hybrid WebView2 COM host with `hybrid_fast` / `--in-process-gpu`, navigate-first boot, phase profiling, targeted adblock globs & per-site shield bypass (`mod.rs`), origin-locked extension popup/options UI (`ext_ui.rs`), and lazy extension sync (`ext_sync.rs`).
+- `src/webview/` — Hybrid WebView2 COM host with `hybrid_fast` / `--in-process-gpu`, zero-buffer CDP `Network.setBlockedURLs`, navigate-first boot, `GetProcessExtendedInfos` cache, opt-in standby controller, phase profiling & per-site shield bypass (`mod.rs`), origin-locked extension popup/options UI (`ext_ui.rs`), and lazy extension sync (`ext_sync.rs`).
 - `src/net.rs`, `src/cache.rs`, `src/image.rs`, `src/favicon.rs`, `src/search.rs` — WinHTTP networking with strict SSRF/header validation, byte-capped LRU cache, bounded WIC image decode, RAM-cached favicons, and DuckDuckGo Lite parser.
-- `src/memopt.rs`, `src/adblock.rs`, `src/security.rs`, `src/ticket.rs` — Startup/post-load/adaptive working-set trimming, EcoQoS, targeted tracker/cryptominer filter globs with per-site bypass, HTML sanitizer/homograph guard/tracking stripper, and anti-spam bug tickets.
+- `src/memopt.rs`, `src/adblock.rs`, `src/security.rs`, `src/ticket.rs` — Role-aware working-set trimming, EcoQoS, targeted CDP/filter adblock patterns with per-site bypass, HTML sanitizer/homograph guard/tracking stripper, and anti-spam bug tickets.
 - `src/extstore.rs`, `src/extbridge.rs`, `src/import.rs`, `src/internal.rs`, `src/store.rs`, `src/json.rs`, `src/theme.rs`, `src/clipboard.rs` — CRC-32-verified store installer, MV3 bridge (`v5`), safe Chrome/Edge importer, `lumen://` pages (`security`, `reading`, `settings`, `bookmarks`, etc.), atomic flat-file storage (`%APPDATA%\lumen`), depth-capped JSON parser, 5-accent themes, and safe Win32 clipboard helpers.
 
 ---

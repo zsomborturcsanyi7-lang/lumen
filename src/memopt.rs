@@ -260,7 +260,7 @@ fn prune_dead_pids(live: &HashSet<u32>, own_pid: u32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProcRole {
+pub enum ProcRole {
     Browser,
     Gpu,
     Renderer,
@@ -572,6 +572,209 @@ pub fn tree_memory_mb() -> (f64, f64, usize) {
     (total_ws as f64 / MB, total_priv as f64 / MB, count)
 }
 
+/// Samples real-time memory across the process tree using WebView2-supplied PIDs/roles
+/// when available (zero `CreateToolhelp32Snapshot`), falling back to `tree_memory_mb()`.
+#[allow(dead_code)]
+pub fn tree_memory_with_roles(known: Option<&[(u32, ProcRole)]>) -> (f64, f64, usize) {
+    let Some(roles) = known.filter(|r| !r.is_empty()) else {
+        return tree_memory_mb();
+    };
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut total_ws: usize = 0;
+    let mut total_priv: usize = 0;
+    let mut count = 0usize;
+    let mut seen = HashSet::with_capacity(roles.len() + 1);
+    seen.insert(own_pid);
+    unsafe {
+        let (ws, priv_u) = query_proc_mem(GetCurrentProcess());
+        total_ws += ws;
+        total_priv += priv_u;
+        count += 1;
+
+        for &(pid, _role) in roles {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let h = OwnedHandle::from_raw(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))
+                .or_else(|| {
+                    OwnedHandle::from_raw(OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                        0,
+                        pid,
+                    ))
+                });
+            if let Some(h) = h {
+                let (kws, kpriv) = query_proc_mem(h.as_raw());
+                if kws > 0 || kpriv > 0 {
+                    total_ws += kws;
+                    total_priv += kpriv;
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count <= 1 {
+        return tree_memory_mb();
+    }
+    const MB: f64 = 1024.0 * 1024.0;
+    (total_ws as f64 / MB, total_priv as f64 / MB, count)
+}
+
+/// Role-aware adaptive OS memory compression using WebView2-supplied PIDs/roles when
+/// available (skips `CreateToolhelp32Snapshot`). Resolves `Utility` -> `Audio` once via
+/// cached command-line check so `AudioService` is never EcoQoS-throttled.
+pub fn adaptive_compress_with_roles(
+    has_keep_awake: bool,
+    known: Option<&[(u32, ProcRole)]>,
+) -> (usize, usize) {
+    let Some(roles) = known.filter(|r| !r.is_empty()) else {
+        return adaptive_compress_tree(has_keep_awake);
+    };
+    const MB: usize = 1024 * 1024;
+    let total_ws_budget: usize = if has_keep_awake { 160 * MB } else { 64 * MB };
+    let mut trimmed = 0usize;
+    let mut eco_applied = 0usize;
+    let mut total_ws = 0usize;
+
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let live_set: HashSet<u32> = roles
+        .iter()
+        .map(|&(pid, _)| pid)
+        .filter(|&pid| pid != own_pid)
+        .collect();
+    if live_set.is_empty() {
+        return adaptive_compress_tree(has_keep_awake);
+    }
+    prune_dead_pids(&live_set, own_pid);
+
+    unsafe {
+        let (own_ws, _) = query_proc_mem(GetCurrentProcess());
+        if own_ws > 8 * MB
+            && cooldown_ready(own_pid, 6)
+            && SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0) != 0
+        {
+            mark_trimmed(own_pid);
+            trimmed += 1;
+            total_ws += own_ws / 4;
+        } else {
+            total_ws += own_ws;
+        }
+
+        let mut seen = HashSet::with_capacity(roles.len() + 1);
+        seen.insert(own_pid);
+        let mut candidates: Vec<(u32, OwnedHandle, usize, f64)> = Vec::new();
+        for &(pid, hint_role) in roles {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let mut has_set_info = true;
+            let h = OwnedHandle::from_raw(OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_SET_INFO | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            ))
+            .or_else(|| {
+                has_set_info = false;
+                OwnedHandle::from_raw(OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                ))
+            });
+            let Some(h) = h else {
+                continue;
+            };
+            // Resolve Utility once so AudioService is never EcoQoS-throttled.
+            let role = if hint_role == ProcRole::Utility {
+                proc_role(pid, h.as_raw())
+            } else {
+                hint_role
+            };
+            let (ws, _) = query_proc_mem(h.as_raw());
+            let cpu = sample_cpu_pct(pid, h.as_raw());
+
+            let (want_eco, want_low, thresh_mb, min_gap) = match role {
+                ProcRole::Crashpad | ProcRole::Utility => (true, true, MB, 4u64),
+                ProcRole::Audio => (false, !has_keep_awake, 16 * MB, 12u64),
+                ProcRole::Extension => (cpu <= 4.0, false, 14 * MB, 10u64),
+                ProcRole::Browser => (cpu <= 2.0, true, 10 * MB, 5u64),
+                ProcRole::Gpu => {
+                    if cpu > 25.0 {
+                        (false, false, 24 * MB, 5u64)
+                    } else {
+                        (cpu <= 2.0, true, 10 * MB, 5u64)
+                    }
+                }
+                ProcRole::Renderer => {
+                    if cpu > 20.0 || has_keep_awake {
+                        let low = !(has_keep_awake && cpu > 15.0);
+                        (false, low, 28 * MB, 4u64)
+                    } else {
+                        (cpu <= 2.0, true, 12 * MB, 4u64)
+                    }
+                }
+            };
+
+            let prev_policy = policy_cache()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&pid).copied());
+            if has_set_info && prev_policy != Some((want_eco, want_low)) {
+                if apply_eco_and_low_mem_handle(h.as_raw(), want_eco, want_low) {
+                    if let Ok(mut m) = policy_cache().lock() {
+                        m.insert(pid, (want_eco, want_low));
+                    }
+                    if want_eco {
+                        eco_applied += 1;
+                    }
+                }
+            } else if want_eco && prev_policy == Some((true, want_low)) {
+                eco_applied += 1;
+            }
+
+            let did_trim = ws > thresh_mb
+                && cooldown_ready(pid, min_gap)
+                && SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0;
+            if did_trim {
+                mark_trimmed(pid);
+                trimmed += 1;
+                total_ws += ws / 4;
+            } else {
+                total_ws += ws;
+                if role != ProcRole::Audio && ws > 5 * MB && candidates.len() < 32 {
+                    candidates.push((pid, h, ws, cpu));
+                }
+            }
+        }
+
+        if total_ws > total_ws_budget {
+            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            for (pid, h, ws, cpu) in candidates {
+                if total_ws <= total_ws_budget {
+                    break;
+                }
+                let gap = if total_ws > 96 * MB {
+                    2
+                } else if cpu > 18.0 {
+                    5
+                } else {
+                    3
+                };
+                if !cooldown_ready(pid, gap) {
+                    continue;
+                }
+                if SetProcessWorkingSetSizeEx(h.as_raw(), usize::MAX, usize::MAX, 0) != 0 {
+                    mark_trimmed(pid);
+                    trimmed += 1;
+                    total_ws = total_ws.saturating_sub((ws * 3) / 4);
+                }
+            }
+        }
+    }
+
+    (trimmed, eco_applied)
+}
+
 /// Role-aware, budget-driven adaptive OS memory compression.
 /// - Reuses a single process handle per child PID (zero redundant `OpenProcess` calls).
 /// - Prunes exited PIDs from caches to prevent PID-reuse misclassification.
@@ -818,6 +1021,13 @@ mod tests {
         assert!(ws > 0.1 && priv_u > 0.1);
         let (_pt, pws, ppriv) = trim_pro_after_load(true);
         assert!(pws > 0.1 && ppriv > 0.1);
+
+        let (rws, rpriv, rcnt) = tree_memory_with_roles(None);
+        assert!(rcnt >= 1 && rws > 0.1 && rpriv > 0.1);
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let (fws, fpriv, fcnt) = tree_memory_with_roles(Some(&[(own_pid, ProcRole::Browser)]));
+        assert!(fcnt >= 1 && fws > 0.1 && fpriv > 0.1);
+        let (_at, _ae) = adaptive_compress_with_roles(false, Some(&[]));
     }
 
     #[test]

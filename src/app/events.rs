@@ -202,6 +202,7 @@ pub unsafe extern "system" fn wnd_proc(
                 let s = unsafe { &mut *p };
                 s.backbuffer = None;
                 s.wv.close_ext_ui();
+                s.wv.close_standby();
             }
             unsafe { PostQuitMessage(0) };
             0
@@ -554,6 +555,12 @@ fn on_mouse_move(s: &mut State, hwnd: HWND, lparam: LPARAM) {
             }
         }
         s.anim.on_hover_change(old, &new_hover);
+        if matches!(new_hover, HoverTarget::NewTab)
+            && s.wv.is_booted()
+            && memopt::system_memory_info().avail_phys_mb >= 1536.0
+        {
+            s.wv.ensure_standby_controller();
+        }
         ensure_high_fps(hwnd, s);
         unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
     }
@@ -2214,6 +2221,7 @@ fn on_timer(s: &mut State, hwnd: HWND) {
             s.last_ram_poll = Instant::now();
             let old_ws = s.ram_ws_mb.round() as i64;
             let sys_mem = memopt::system_memory_info();
+            let pressure = sys_mem.avail_phys_mb < 1024.0 || sys_mem.load_pct >= 80;
             if sys_mem.avail_phys_mb < 600.0 || sys_mem.load_pct >= 88 {
                 s.wv.suspend_background_tabs(true);
                 for did in s.wv.discard_idle_tabs() {
@@ -2224,18 +2232,33 @@ fn on_timer(s: &mut State, hwnd: HWND) {
                     }
                 }
             }
-            let (ws, priv_u, procs) = memopt::tree_memory_mb();
+            let roles = s.wv.pro_process_pids();
+            let (ws, priv_u, procs) = memopt::tree_memory_with_roles(roles.as_deref());
+            s.wv.refresh_pro_process_infos();
             s.ram_ws_mb = ws;
             s.ram_priv_mb = priv_u;
             s.ram_procs = procs;
             let in_relief = s.oom_guard.in_relief(Instant::now());
-            if s.settings.realtime_compress
-                && !s.tabs[s.active].loading
-                && s.last_rt_trim.elapsed() >= Duration::from_secs(4)
-                && ws > 55.0
-            {
+            let any_loading = s.tabs.iter().any(|t| t.loading);
+            let idle_10s = s
+                .last_nav_done
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
+            // Never thrash active tab working set on load; trim only under real pressure or idle > 10s.
+            let should_trim = pressure
+                || (s.settings.realtime_compress
+                    && !any_loading
+                    && idle_10s
+                    && ws > 300.0
+                    && s.last_rt_trim.elapsed() >= Duration::from_secs(10));
+            if should_trim {
                 s.last_rt_trim = Instant::now();
-                if !in_relief && ws > 140.0 && s.last_cdp_purge.elapsed() >= Duration::from_secs(10) {
+                let need_cdp = (pressure
+                    && !in_relief
+                    && s.last_cdp_purge.elapsed() >= Duration::from_secs(15))
+                    || (!in_relief
+                        && ws > 350.0
+                        && s.last_cdp_purge.elapsed() >= Duration::from_secs(30));
+                if need_cdp {
                     s.cdp_purges += s.wv.cdp_purge_memory(false, false) as u64;
                     s.last_cdp_purge = Instant::now();
                 }
@@ -2317,6 +2340,9 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                 s.tabs[s.active].status = format!("error: Pro engine: {err}");
             }
         }
+        WvEvent::StandbyReady(res) => {
+            s.wv.on_standby_ready(res);
+        }
         WvEvent::ControllerReady { tab_id, url, result } => {
             if let Some(err) = s.wv.on_controller_ready(tab_id, url, result) {
                 if let Some(idx) = s.tab_idx_by_id(tab_id) {
@@ -2361,6 +2387,7 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                     t.status = "Pro loading…".into();
                 } else {
                     s.wv.mark_nav_done();
+                    s.last_nav_done = Some(Instant::now());
                     let t = &mut s.tabs[idx];
                     t.last_fetch_ms = t.load_started.elapsed().as_millis() as u64;
                     t.status = format!(
@@ -2368,7 +2395,7 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                         t.last_fetch_ms,
                         s.wv.adblock_count()
                     );
-                    // Flush completion metrics before post-load trimming / background warmup.
+                    // Flush completion metrics immediately; do not thrash active tab WS on load.
                     s.write_metrics();
                     if !s.wv.loaded_extensions.is_empty() {
                         s.wv.execute_script(
@@ -2377,17 +2404,7 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                             "document.documentElement.getAttribute('data-lumen-mv3') || ''",
                         );
                     }
-                    if s.settings.realtime_compress {
-                        let in_relief = s.oom_guard.in_relief(Instant::now());
-                        if !in_relief {
-                            s.cdp_purges += s.wv.cdp_purge_memory(false, false) as u64;
-                            s.last_cdp_purge = Instant::now();
-                        }
-                        let (_, eco) = s.wv.apply_realtime_compression(in_relief);
-                        s.eco_procs = eco;
-                        s.rt_trims += 1;
-                        s.last_rt_trim = Instant::now();
-                    }
+                    s.wv.refresh_pro_process_infos();
                     s.spawn_deferred_warmup();
                     if !s.pending_extra_tabs.is_empty() {
                         let extras = std::mem::take(&mut s.pending_extra_tabs);
@@ -2395,6 +2412,10 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                             open_background_pro_tab(s, &u);
                         }
                         s.sync_webview();
+                    } else if std::env::var("LUMEN_STANDBY_CONTROLLER").as_deref() == Ok("1")
+                        && memopt::system_memory_info().avail_phys_mb >= 1536.0
+                    {
+                        s.wv.ensure_standby_controller();
                     }
                 }
             }

@@ -67,6 +67,17 @@ fn install_binary_hardening() {
     }
 }
 
+fn spawn_dns_warm(url: &str) {
+    let port = if url.starts_with("http://") { 80u16 } else { 443u16 };
+    let host = host_of(url);
+    if !host.is_empty() && host.contains('.') {
+        std::thread::spawn(move || {
+            use std::net::ToSocketAddrs;
+            let _ = (host.as_str(), port).to_socket_addrs();
+        });
+    }
+}
+
 fn main() {
     install_binary_hardening();
     install_panic_log();
@@ -159,6 +170,41 @@ fn main() {
         }
     }
 
+    let first_url = match first_target {
+        Ok(security::Target::Web(u)) => u,
+        Ok(security::Target::Internal(p)) => format!("lumen://{p}"),
+        _ => "about:blank".to_string(),
+    };
+
+    // Start WebView2 environment creation & OS DNS warm at T=0 before Win32 window setup (no HWND needed).
+    let mut wv = WebViewManager::new(
+        std::ptr::null_mut(),
+        wv_tx,
+        settings.adblock_enabled,
+        settings.realtime_compress,
+    );
+    wv.dark_ui = settings.dark_mode;
+    wv.set_google_email_hint(&settings.google_account);
+    wv.set_shield_disabled_hosts(&settings.shield_allowlist);
+    if std::env::var("LUMEN_WV2_PRESET").is_err()
+        || settings.sleep_secs != 10
+        || settings.discard_secs != 60
+    {
+        wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
+    }
+    let boot_url = if !restored_session.is_empty() {
+        &restored_session[0].0
+    } else {
+        &first_url
+    };
+    let pro_boot = adblock::needs_pro_engine(boot_url, settings.engine_policy);
+    if pro_boot {
+        wv.prewarm_env();
+        if boot_url.starts_with("http://") || boot_url.starts_with("https://") {
+            spawn_dns_warm(boot_url);
+        }
+    }
+
     unsafe {
         let init_dpi = system_dpi();
         let icon_big = create_app_icon(32);
@@ -182,12 +228,6 @@ fn main() {
             return;
         }
         let bookmarks = store::bookmarks();
-
-        let first_url = match first_target {
-            Ok(security::Target::Web(u)) => u,
-            Ok(security::Target::Internal(p)) => format!("lumen://{p}"),
-            _ => "about:blank".to_string(),
-        };
 
         let sw = GetSystemMetrics(SM_CXSCREEN).max(800);
         let sh = GetSystemMetrics(SM_CYSCREEN).max(600);
@@ -234,26 +274,7 @@ fn main() {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
 
-        let mut wv = WebViewManager::new(
-            hwnd as *mut c_void,
-            wv_tx,
-            settings.adblock_enabled,
-            settings.realtime_compress,
-        );
-        wv.dark_ui = settings.dark_mode;
-        wv.set_google_email_hint(&settings.google_account);
-        wv.set_shield_disabled_hosts(&settings.shield_allowlist);
-        if std::env::var("LUMEN_WV2_PRESET").is_err()
-            || settings.sleep_secs != 10
-            || settings.discard_secs != 60
-        {
-            wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
-        }
-        let pro_boot = if !restored_session.is_empty() {
-            adblock::needs_pro_engine(&restored_session[0].0, settings.engine_policy)
-        } else {
-            adblock::needs_pro_engine(&first_url, settings.engine_policy)
-        };
+        wv.set_parent_hwnd(hwnd as *mut c_void);
         let pending_extra_tabs: Vec<String> = std::env::var("LUMEN_PRO_EXTRA_TABS")
             .ok()
             .map(|raw| {
@@ -377,6 +398,7 @@ fn main() {
             last_ram_poll: Instant::now(),
             last_rt_trim: Instant::now(),
             last_cdp_purge: Instant::now(),
+            last_nav_done: None,
             ram_ws_mb: 0.0,
             ram_priv_mb: 0.0,
             ram_procs: 1,
@@ -404,7 +426,7 @@ fn main() {
         net::set_ui_hwnd(hwnd as isize);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut State) as isize);
         if pro_boot {
-            state.wv.prewarm_env();
+            net::notify_ui();
         }
 
         let search_pre_url = store::SEARCH_ENGINES
@@ -491,6 +513,8 @@ fn main() {
         }
         if !pro_boot {
             state.spawn_deferred_warmup();
+        } else {
+            net::notify_ui();
         }
 
         let mut msg: MSG = std::mem::zeroed();

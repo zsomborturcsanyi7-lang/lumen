@@ -453,10 +453,7 @@ const BLOCKED_PATH_GLOBS: &[&str] = &[
     "*://*/gtag/js*",
 ];
 
-/// Returns targeted WebView2 `AddWebResourceRequestedFilter` URI glob patterns built
-/// strictly from `BLOCKED_HOSTS` and `BLOCKED_PATH_GLOBS`. Normal page assets bypass
-/// the host callback completely in Chromium C++ with zero cross-process COM IPC.
-pub fn blocked_filter_patterns() -> Vec<String> {
+fn build_filter_patterns() -> Vec<String> {
     let mut out = Vec::with_capacity(BLOCKED_HOSTS.len() * 2 + BLOCKED_PATH_GLOBS.len());
     for host in BLOCKED_HOSTS {
         out.push(format!("*://{host}/*"));
@@ -469,6 +466,20 @@ pub fn blocked_filter_patterns() -> Vec<String> {
         out.push((*pat).to_string());
     }
     out
+}
+
+/// Returns targeted WebView2 `AddWebResourceRequestedFilter` URI glob patterns built
+/// strictly from `BLOCKED_HOSTS` and `BLOCKED_PATH_GLOBS`. Normal page assets bypass
+/// the host callback completely in Chromium C++ with zero cross-process COM IPC.
+pub fn blocked_filter_patterns() -> Vec<String> {
+    build_filter_patterns()
+}
+
+/// Returns targeted CDP `Network.setBlockedURLs` URL glob patterns built strictly from
+/// `BLOCKED_HOSTS` and `BLOCKED_PATH_GLOBS` (excludes CAPTCHA, OAuth, and media playback).
+/// Blocks requests natively inside Chromium's C++ NetworkService in 2 IPC calls total.
+pub fn blocked_cdp_patterns() -> Vec<String> {
+    build_filter_patterns()
 }
 
 /// Respects the per-site shield bypass list before evaluating `should_block_resource`.
@@ -561,6 +572,8 @@ mod tests {
     #[test]
     fn targeted_filter_patterns_exclude_auth_and_captcha() {
         let pats = blocked_filter_patterns();
+        let cdp = blocked_cdp_patterns();
+        assert_eq!(pats, cdp);
         assert!(pats.iter().any(|p| p == "*://*.doubleclick.net/*"));
         assert!(pats.iter().any(|p| p == "*://doubleclick.net/*"));
         assert!(pats.iter().any(|p| p == "*://ads.youtube.com/*"));

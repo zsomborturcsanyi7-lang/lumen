@@ -263,6 +263,7 @@ pub struct State {
     pub last_ram_poll: Instant,
     pub last_rt_trim: Instant,
     pub last_cdp_purge: Instant,
+    pub last_nav_done: Option<Instant>,
     pub ram_ws_mb: f64,
     pub ram_priv_mb: f64,
     pub ram_procs: usize,

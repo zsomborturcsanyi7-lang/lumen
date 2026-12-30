@@ -646,10 +646,24 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
         return true;
     }
     if action == "action:export_bookmarks" {
-        let out_path = downloads_dir().join("lumen_bookmarks.html");
+        let dir = downloads_dir();
+        let mut out_path = dir.join("lumen_bookmarks.html");
+        if out_path.exists() {
+            for idx in 1..=999u32 {
+                let candidate = dir.join(format!("lumen_bookmarks_{idx}.html"));
+                if !candidate.exists() {
+                    out_path = candidate;
+                    break;
+                }
+            }
+        }
         match store::export_bookmarks_html(&out_path) {
             Ok(n) => {
-                push_toast(s, format!("Exported {n} bookmarks to Downloads"), false);
+                let fname = out_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "lumen_bookmarks.html".into());
+                push_toast(s, format!("Exported {n} bookmarks ({fname})"), false);
                 s.tabs[s.active].status =
                     format!("Exported {n} bookmarks to {}", out_path.to_string_lossy());
             }
