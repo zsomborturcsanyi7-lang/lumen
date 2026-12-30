@@ -4,6 +4,7 @@
 param(
     [int]$Trials = 3,
     [string]$OutJson = "",
+    [string]$LumenPreset = "",
     [switch]$Visible
 )
 
@@ -201,19 +202,24 @@ function Median([double[]]$vals) {
     return [Math]::Round(($s[$mid - 1] + $s[$mid]) / 2.0, 1)
 }
 
-function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]$settleSec, [bool]$isLumen, [int]$trial) {
-    $tag = "lbench_${browser}_$trial_" + [Guid]::NewGuid().ToString('N').Substring(0, 6)
+function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [string]$extraUrls, [string]$caseLabel, [int]$settleSec, [bool]$isLumen, [int]$trial) {
+    $tag = "lbench_${browser}_${caseLabel}_$trial_" + [Guid]::NewGuid().ToString('N').Substring(0, 6)
     $tmp = Join-Path $env:TEMP $tag
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     $oldApp = $env:APPDATA
     $oldSkip = $env:LUMEN_SKIP_ONBOARD
     $oldOff = $env:LUMEN_OFFSCREEN
+    $oldPreset = $env:LUMEN_WV2_PRESET
+    $oldExtra = $env:LUMEN_PRO_EXTRA_TABS
+    $oldEng = $env:LUMEN_ENGINE
     $p = $null
     try {
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
         if ($isLumen) {
             $env:APPDATA = $tmp
             $env:LUMEN_SKIP_ONBOARD = '1'
+            $env:LUMEN_ENGINE = 'pro'
+            if (-not [string]::IsNullOrEmpty($LumenPreset)) { $env:LUMEN_WV2_PRESET = $LumenPreset } else { Remove-Item Env:LUMEN_WV2_PRESET -ErrorAction SilentlyContinue }
+            if (-not [string]::IsNullOrEmpty($extraUrls)) { $env:LUMEN_PRO_EXTRA_TABS = $extraUrls } else { Remove-Item Env:LUMEN_PRO_EXTRA_TABS -ErrorAction SilentlyContinue }
             if (-not $Visible) {
                 $env:LUMEN_OFFSCREEN = '1'
                 $pidNum = [WinBenchApi]::StartNoActivate($exe, "`"$url`"", $false)
@@ -223,7 +229,14 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]
             }
         } else {
             $extra = if ($Visible) { '' } else { '--window-position=-32000,-32000 --window-size=1280,800 ' }
-            $args = "--user-data-dir=`"$tmp`" $extra--no-first-run --no-default-browser-check --new-window `"$url`""
+            $urlArgs = "`"$url`""
+            if (-not [string]::IsNullOrEmpty($extraUrls)) {
+                foreach ($eu in ($extraUrls -split ',')) {
+                    $trimU = $eu.Trim()
+                    if ($trimU) { $urlArgs += " `"$trimU`"" }
+                }
+            }
+            $args = "--user-data-dir=`"$tmp`" $extra--no-first-run --no-default-browser-check --new-window $urlArgs"
             if (-not $Visible) {
                 $pidNum = [WinBenchApi]::StartNoActivate($exe, $args, $false)
                 $p = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
@@ -241,6 +254,7 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]
         $diskMb = Get-DirSizeMb $tmp
         return [PSCustomObject]@{
             Browser   = $browser
+            Case      = $caseLabel
             Url       = $url
             Trial     = $trial
             LaunchMs  = $launchMs
@@ -256,6 +270,9 @@ function Measure-ResourceRun([string]$browser, [string]$exe, [string]$url, [int]
         $env:APPDATA = $oldApp
         if ($null -eq $oldSkip) { Remove-Item Env:LUMEN_SKIP_ONBOARD -ErrorAction SilentlyContinue } else { $env:LUMEN_SKIP_ONBOARD = $oldSkip }
         if ($null -eq $oldOff) { Remove-Item Env:LUMEN_OFFSCREEN -ErrorAction SilentlyContinue } else { $env:LUMEN_OFFSCREEN = $oldOff }
+        if ($null -eq $oldPreset) { Remove-Item Env:LUMEN_WV2_PRESET -ErrorAction SilentlyContinue } else { $env:LUMEN_WV2_PRESET = $oldPreset }
+        if ($null -eq $oldExtra) { Remove-Item Env:LUMEN_PRO_EXTRA_TABS -ErrorAction SilentlyContinue } else { $env:LUMEN_PRO_EXTRA_TABS = $oldExtra }
+        if ($null -eq $oldEng) { Remove-Item Env:LUMEN_ENGINE -ErrorAction SilentlyContinue } else { $env:LUMEN_ENGINE = $oldEng }
         Remove-TempDir $tmp
     }
 }
@@ -268,6 +285,8 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
     $oldApp = $env:APPDATA
     $oldSkip = $env:LUMEN_SKIP_ONBOARD
     $oldOff = $env:LUMEN_OFFSCREEN
+    $oldPreset = $env:LUMEN_WV2_PRESET
+    $oldEng = $env:LUMEN_ENGINE
     $oldMet = $env:LUMEN_METRICS_FILE
     $oldAuto = $env:LUMEN_AUTO_EXIT_SECS
     $p = $null
@@ -276,6 +295,8 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
         if ($isLumen) {
             $env:APPDATA = $tmp
             $env:LUMEN_SKIP_ONBOARD = '1'
+            $env:LUMEN_ENGINE = 'pro'
+            if (-not [string]::IsNullOrEmpty($LumenPreset)) { $env:LUMEN_WV2_PRESET = $LumenPreset } else { Remove-Item Env:LUMEN_WV2_PRESET -ErrorAction SilentlyContinue }
             $env:LUMEN_METRICS_FILE = $mfile
             $env:LUMEN_AUTO_EXIT_SECS = '14'
             if (-not $Visible) {
@@ -285,7 +306,8 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
             } else {
                 $p = Start-Process -FilePath $exe -ArgumentList $url -PassThru
             }
-            $wallMs = -1.0; $navMs = -1.0; $eng = 'lite'
+            $wallMs = -1.0; $navMs = -1.0; $eng = 'pro'
+            $envReady = -1; $ctrlReady = -1; $navStart = -1; $navDone = -1; $extEn = $null
             while ($sw.ElapsedMilliseconds -lt 12000) {
                 if (Test-Path $mfile) {
                     try {
@@ -294,11 +316,16 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
                             $wallMs = [Math]::Round($sw.Elapsed.TotalMilliseconds, 1)
                             $navMs = [double]$j.last_fetch_ms
                             $eng = $j.engine
+                            if ($null -ne $j.wv2_env_ready_ms) { $envReady = [int]$j.wv2_env_ready_ms }
+                            if ($null -ne $j.wv2_ctrl_ready_ms) { $ctrlReady = [int]$j.wv2_ctrl_ready_ms }
+                            if ($null -ne $j.wv2_nav_start_ms) { $navStart = [int]$j.wv2_nav_start_ms }
+                            if ($null -ne $j.wv2_nav_done_ms) { $navDone = [int]$j.wv2_nav_done_ms }
+                            if ($null -ne $j.wv2_ext_enabled) { $extEn = [bool]$j.wv2_ext_enabled }
                             break
                         }
                     } catch {}
                 }
-                Start-Sleep -Milliseconds 25
+                Start-Sleep -Milliseconds 20
             }
             return [PSCustomObject]@{
                 Browser = $browser
@@ -308,6 +335,11 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
                 NavMs = $navMs
                 DclMs = $navMs
                 WallMs = $wallMs
+                EnvReadyMs = $envReady
+                CtrlReadyMs = $ctrlReady
+                NavStartMs = $navStart
+                NavDoneMs = $navDone
+                ExtEnabled = $extEn
             }
         } else {
             $headless = if ($Visible) { '' } else { '--headless=new --window-size=1280,800 ' }
@@ -370,6 +402,8 @@ function Measure-LoadRun([string]$browser, [string]$exe, [string]$url, [bool]$is
         $env:APPDATA = $oldApp
         if ($null -eq $oldSkip) { Remove-Item Env:LUMEN_SKIP_ONBOARD -ErrorAction SilentlyContinue } else { $env:LUMEN_SKIP_ONBOARD = $oldSkip }
         if ($null -eq $oldOff) { Remove-Item Env:LUMEN_OFFSCREEN -ErrorAction SilentlyContinue } else { $env:LUMEN_OFFSCREEN = $oldOff }
+        if ($null -eq $oldPreset) { Remove-Item Env:LUMEN_WV2_PRESET -ErrorAction SilentlyContinue } else { $env:LUMEN_WV2_PRESET = $oldPreset }
+        if ($null -eq $oldEng) { Remove-Item Env:LUMEN_ENGINE -ErrorAction SilentlyContinue } else { $env:LUMEN_ENGINE = $oldEng }
         if ($null -eq $oldMet) { Remove-Item Env:LUMEN_METRICS_FILE -ErrorAction SilentlyContinue } else { $env:LUMEN_METRICS_FILE = $oldMet }
         if ($null -eq $oldAuto) { Remove-Item Env:LUMEN_AUTO_EXIT_SECS -ErrorAction SilentlyContinue } else { $env:LUMEN_AUTO_EXIT_SECS = $oldAuto }
         Remove-TempDir $tmp
@@ -400,16 +434,18 @@ foreach ($b in $browsers) {
 
 $resTrials = @()
 $resSites = @(
-    @{ Url = 'about:blank'; Settle = 5 },
-    @{ Url = 'https://en.wikipedia.org/wiki/Rust_(programming_language)'; Settle = 7 },
-    @{ Url = 'https://www.youtube.com/'; Settle = 10 }
+    @{ Label = 'example_pro';   Url = 'https://example.com/';                                     Extra = '';                                            Settle = 5 },
+    @{ Label = 'wikipedia_pro'; Url = 'https://en.wikipedia.org/wiki/Rust_(programming_language)'; Extra = '';                                            Settle = 7 },
+    @{ Label = 'youtube_pro';   Url = 'https://www.youtube.com/';                                 Extra = '';                                            Settle = 10 },
+    @{ Label = 'multitab_3';    Url = 'https://en.wikipedia.org/wiki/Rust_(programming_language)'; Extra = 'https://example.com/,https://www.youtube.com/'; Settle = 14 },
+    @{ Label = 'newtab_idle';   Url = 'about:blank';                                              Extra = '';                                            Settle = 5 }
 )
 foreach ($site in $resSites) {
     for ($t = 1; $t -le $Trials; $t++) {
         foreach ($b in $browsers) {
-            $r = Measure-ResourceRun $b.Name $b.Exe $site.Url $site.Settle $b.IsLumen $t
+            $r = Measure-ResourceRun $b.Name $b.Exe $site.Url $site.Extra $site.Label $site.Settle $b.IsLumen $t
             $resTrials += $r
-            Write-Output ("RES|$($r.Browser)|$($r.Url)|T=$t|LAUNCH=$($r.LaunchMs)|PEAK_WS=$($r.PeakWsMb)|WS=$($r.WsMb)|PRIV=$($r.PrivMb)|PROCS=$($r.Procs)|CPU_S=$($r.CpuSec)|DISK=$($r.DiskMb)")
+            Write-Output ("RES|$($r.Browser)|$($r.Case)|T=$t|LAUNCH=$($r.LaunchMs)|PEAK_WS=$($r.PeakWsMb)|WS=$($r.WsMb)|PRIV=$($r.PrivMb)|PROCS=$($r.Procs)|CPU_S=$($r.CpuSec)|DISK=$($r.DiskMb)")
         }
     }
 }
@@ -427,7 +463,8 @@ foreach ($u in $loadSites) {
             $portBase++
             $lr = Measure-LoadRun $b.Name $b.Exe $u $b.IsLumen $t $portBase
             $loadTrials += $lr
-            Write-Output ("LOAD|$($lr.Browser)|$($lr.Url)|T=$t|ENG=$($lr.Engine)|DCL=$($lr.DclMs)|NAV=$($lr.NavMs)|WALL=$($lr.WallMs)")
+        $phaseInfo = if ($lr.Browser -eq 'Lumen' -and $null -ne $lr.EnvReadyMs -and $lr.EnvReadyMs -ge 0) { "|ENV=$($lr.EnvReadyMs)|CTRL=$($lr.CtrlReadyMs)|NS=$($lr.NavStartMs)|ND=$($lr.NavDoneMs)|EXT=$($lr.ExtEnabled)" } else { '' }
+            Write-Output ("LOAD|$($lr.Browser)|$($lr.Url)|T=$t|ENG=$($lr.Engine)|DCL=$($lr.DclMs)|NAV=$($lr.NavMs)|WALL=$($lr.WallMs)$phaseInfo")
         }
     }
 }
@@ -435,9 +472,10 @@ foreach ($u in $loadSites) {
 $resSummary = @()
 foreach ($site in $resSites) {
     foreach ($b in $browsers) {
-        $sub = @($resTrials | Where-Object { $_.Browser -eq $b.Name -and $_.Url -eq $site.Url })
+        $sub = @($resTrials | Where-Object { $_.Browser -eq $b.Name -and $_.Case -eq $site.Label })
         $obj = [PSCustomObject]@{
             Browser = $b.Name
+            Case = $site.Label
             Url = $site.Url
             LaunchMed = Median @($sub.LaunchMs)
             PeakWsMed = Median @($sub.PeakWsMb)
@@ -450,7 +488,7 @@ foreach ($site in $resSites) {
             DiskMed = Median @($sub.DiskMb)
         }
         $resSummary += $obj
-        Write-Output ("SUM_RES|$($obj.Browser)|$($obj.Url)|LAUNCH_MED=$($obj.LaunchMed)|PEAK_WS_MED=$($obj.PeakWsMed)|WS_MED=$($obj.WsMed) ($($obj.WsMin)-$($obj.WsMax))|PRIV_MED=$($obj.PrivMed)|PROCS=$($obj.ProcsMed)|CPU_MED=$($obj.CpuMed)|DISK_MED=$($obj.DiskMed)")
+        Write-Output ("SUM_RES|$($obj.Browser)|$($obj.Case)|LAUNCH_MED=$($obj.LaunchMed)|PEAK_WS_MED=$($obj.PeakWsMed)|WS_MED=$($obj.WsMed) ($($obj.WsMin)-$($obj.WsMax))|PRIV_MED=$($obj.PrivMed)|PROCS=$($obj.ProcsMed)|CPU_MED=$($obj.CpuMed)|DISK_MED=$($obj.DiskMed)")
     }
 }
 
@@ -486,6 +524,7 @@ if (-not [string]::IsNullOrEmpty($OutJson)) {
     @{
         timestamp = (Get-Date).ToString('o')
         mode = if ($Visible) { 'visible' } else { 'offscreen_headless' }
+        lumen_preset = if ([string]::IsNullOrEmpty($LumenPreset)) { 'default' } else { $LumenPreset }
         stray_procs = $strayProcs
         system = @{ os = $os.Caption; cpu = $cpu.Name.Trim(); ram_gb = $ramGb }
         binaries = $diskFootprints

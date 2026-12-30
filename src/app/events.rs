@@ -32,9 +32,9 @@ use super::nav::{
     apply_page_response, build_omnibox, clamp_char_boundary, close_tab, count_find,
     execute_menu_item, go_history, handle_action, handle_onboard_click, handle_shortcut,
     handle_ticket_click, jump_to_find, navigate, navigate_full, new_tab, new_tab_with_url,
-    open_devtools_for_active, push_toast, refresh_internal_if_needed, reload_tab,
-    reopen_closed_tab, selected_text, spawn_store_install, spawn_store_url, submit_form,
-    sync_tab_pill_anim, toggle_active_engine,
+    open_background_pro_tab, open_devtools_for_active, push_toast, refresh_internal_if_needed,
+    reload_tab, reopen_closed_tab, selected_text, spawn_store_install, spawn_store_url,
+    submit_form, sync_tab_pill_anim, toggle_active_engine,
 };
 use super::state::{ExtJobResult, State};
 
@@ -2131,6 +2131,16 @@ fn drain_async_channels(s: &mut State, hwnd: HWND) -> bool {
                 s.refresh_ext_cache();
                 s.store_installed += 1;
                 s.ext_store_status = match res {
+                    Ok(()) if s.wv.is_booted() && !s.wv.extensions_enabled_in_env() => {
+                        push_toast(
+                            s,
+                            "Extension installed — restart Lumen to activate in Pro engine",
+                            false,
+                        );
+                        format!(
+                            "Installed ({name}) — restart Lumen to activate in Pro engine"
+                        )
+                    }
                     Ok(()) => format!("Installed and registered: {name}"),
                     Err(e) => format!("Installed ({name}), load note: {e}"),
                 };
@@ -2237,6 +2247,10 @@ fn on_timer(s: &mut State, hwnd: HWND) {
                 need_repaint = true;
             }
         }
+    }
+
+    if s.deferred_warmup.is_some() && s.started.elapsed() >= Duration::from_millis(2500) {
+        s.spawn_deferred_warmup();
     }
 
     s.wv.poll_staged_extensions();
@@ -2346,12 +2360,16 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                     }
                     t.status = "Pro loading…".into();
                 } else {
+                    s.wv.mark_nav_done();
+                    let t = &mut s.tabs[idx];
                     t.last_fetch_ms = t.load_started.elapsed().as_millis() as u64;
                     t.status = format!(
                         "Pro ready ({} ms · {} ads blocked)",
                         t.last_fetch_ms,
                         s.wv.adblock_count()
                     );
+                    // Flush completion metrics before post-load trimming / background warmup.
+                    s.write_metrics();
                     if !s.wv.loaded_extensions.is_empty() {
                         s.wv.execute_script(
                             tab_id,
@@ -2370,10 +2388,15 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                         s.rt_trims += 1;
                         s.last_rt_trim = Instant::now();
                     }
+                    s.spawn_deferred_warmup();
+                    if !s.pending_extra_tabs.is_empty() {
+                        let extras = std::mem::take(&mut s.pending_extra_tabs);
+                        for u in extras {
+                            open_background_pro_tab(s, &u);
+                        }
+                        s.sync_webview();
+                    }
                 }
-            }
-            if !loading {
-                s.write_metrics();
             }
         }
         WvEvent::NewTab(u) => new_tab_with_url(s, &u, true),

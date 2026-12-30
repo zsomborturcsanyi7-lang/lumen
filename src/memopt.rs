@@ -740,6 +740,16 @@ pub fn trim_startup_working_set() -> (usize, f64, f64) {
     (trimmed, ws, priv_u)
 }
 
+/// Runs a role-aware post-load working-set trim across the WebView2 process tree,
+/// reclaiming cold V8/font/startup scratch pages while keeping active audio/video smooth.
+/// Returns `(trimmed_procs, ws_mb, priv_mb)`.
+#[allow(dead_code)]
+pub fn trim_pro_after_load(has_keep_awake: bool) -> (usize, f64, f64) {
+    let (trimmed, _eco) = adaptive_compress_tree(has_keep_awake);
+    let (ws, priv_u, _) = tree_memory_mb();
+    (trimmed, ws, priv_u)
+}
+
 /// Invokes Windows working-set trimming (`SetProcessWorkingSetSizeEx` -1, -1)
 /// across the main process and all WebView2 child processes (manual compress).
 pub fn trim_process_tree() -> usize {
@@ -806,6 +816,8 @@ mod tests {
         let (startup_trimmed, ws, priv_u) = trim_startup_working_set();
         assert!(startup_trimmed >= 1);
         assert!(ws > 0.1 && priv_u > 0.1);
+        let (_pt, pws, ppriv) = trim_pro_after_load(true);
+        assert!(pws > 0.1 && ppriv > 0.1);
     }
 
     #[test]

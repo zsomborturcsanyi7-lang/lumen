@@ -210,6 +210,9 @@ impl WebViewManager {
             self.ensure_env();
             return Ok(format!("Starting extension engine ({disp_name})…"));
         }
+        if !self.extensions_enabled_in_env {
+            return Err("Extension installed — restart Lumen to activate in Pro engine".into());
+        }
         let env = self.env.clone().unwrap();
 
         let ext_id = self.resolve_ext_id(ext_dir);

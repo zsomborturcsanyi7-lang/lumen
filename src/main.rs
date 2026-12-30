@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use app::events::wnd_proc;
 use app::nav::{navigate, normalize, request_favicon};
-use app::state::{ExtJobResult, FavMsg, FetchMsg, ImgMsg, State, Tab};
+use app::state::{DeferredWarmup, ExtJobResult, FavMsg, FetchMsg, ImgMsg, State, Tab};
 use theme::{Theme, to_argb};
 use ui::anim::AnimState;
 use ui::{
@@ -243,7 +243,30 @@ fn main() {
         wv.dark_ui = settings.dark_mode;
         wv.set_google_email_hint(&settings.google_account);
         wv.set_shield_disabled_hosts(&settings.shield_allowlist);
-        wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
+        if std::env::var("LUMEN_WV2_PRESET").is_err()
+            || settings.sleep_secs != 10
+            || settings.discard_secs != 60
+        {
+            wv.set_sleep_timings(settings.sleep_secs, settings.discard_secs);
+        }
+        let pro_boot = if !restored_session.is_empty() {
+            adblock::needs_pro_engine(&restored_session[0].0, settings.engine_policy)
+        } else {
+            adblock::needs_pro_engine(&first_url, settings.engine_policy)
+        };
+        let pending_extra_tabs: Vec<String> = std::env::var("LUMEN_PRO_EXTRA_TABS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter_map(|u| match security::classify(u) {
+                        Ok(security::Target::Web(clean)) => Some(clean),
+                        _ => None,
+                    })
+                    .take(ui::MAX_TABS.saturating_sub(1))
+                    .collect()
+            })
+            .unwrap_or_default();
         let (init_tabs, next_tab_id) = if !restored_session.is_empty() {
             let mut list = Vec::with_capacity(restored_session.len());
             let mut id = 1u64;
@@ -303,6 +326,8 @@ fn main() {
             warmup_done_rx,
             history_cache: Vec::new(),
             history_loaded: false,
+            deferred_warmup: None,
+            pending_extra_tabs,
             favicons: HashMap::new(),
             fav_pending: HashSet::new(),
             size: (init_w, init_h),
@@ -378,28 +403,45 @@ fn main() {
 
         net::set_ui_hwnd(hwnd as isize);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut State) as isize);
+        if pro_boot {
+            state.wv.prewarm_env();
+        }
 
-        // Load disk-cached bookmark favicons immediately (< 1ms), fetch missing ones on 1 worker
+        let search_pre_url = store::SEARCH_ENGINES
+            .get(state.settings.search_engine)
+            .map(|(_, u)| (*u).to_string());
         let no_fav = std::env::var("LUMEN_NO_FAVICON").is_ok();
         let fav_sz = sc(20, real_dpi).clamp(16, 32);
         let bg_argb = to_argb(state.theme.main_bg);
         let mut missing_hosts: Vec<String> = Vec::new();
-        for b in state.bookmarks.iter().take(6) {
-            let clean = host_of(&b.url).trim().to_ascii_lowercase();
-            if clean.is_empty() || !clean.contains('.') || state.favicons.contains_key(&clean) {
-                continue;
-            }
-            if let Some(bytes) = favicon::load_cached_favicon(&clean) {
-                if let Some(dec) = image::decode_to_bitmap(&bytes, fav_sz, fav_sz, bg_argb) {
-                    state.favicons.insert(clean, dec);
+        if !pro_boot {
+            // Load disk-cached bookmark favicons immediately (< 1ms) on Lite starts only
+            for b in state.bookmarks.iter().take(6) {
+                let clean = host_of(&b.url).trim().to_ascii_lowercase();
+                if clean.is_empty() || !clean.contains('.') || state.favicons.contains_key(&clean) {
                     continue;
                 }
-            }
-            if !no_fav && !missing_hosts.contains(&clean) {
-                state.fav_pending.insert(clean.clone());
-                missing_hosts.push(clean);
+                if let Some(bytes) = favicon::load_cached_favicon(&clean) {
+                    if let Some(dec) = image::decode_to_bitmap(&bytes, fav_sz, fav_sz, bg_argb) {
+                        state.favicons.insert(clean, dec);
+                        continue;
+                    }
+                }
+                if !no_fav && !missing_hosts.contains(&clean) {
+                    state.fav_pending.insert(clean.clone());
+                    missing_hosts.push(clean);
+                }
             }
         }
+        state.deferred_warmup = Some(DeferredWarmup {
+            missing_hosts,
+            search_pre_url,
+            mem_tx,
+            hist_tx,
+            browser_tx,
+            fav_tx: startup_fav_tx,
+            warmup_done_tx,
+        });
         if let Some((ref pre_u, t0)) = prestarted_lite {
             let t = &mut state.tabs[0];
             t.nav_gen = 1;
@@ -418,8 +460,6 @@ fn main() {
         } else if !restored_session.is_empty() {
             let first = restored_session[0].0.clone();
             navigate(&mut state, &first, false);
-        } else if adblock::needs_pro_engine(&state.tabs[0].url, state.settings.engine_policy) {
-            state.wv.prewarm_env();
         }
         if offscreen {
             SetWindowPos(
@@ -449,32 +489,9 @@ fn main() {
             state.ram_priv_mb = priv_u;
             state.ram_procs = 1;
         }
-
-        let search_pre_url = store::SEARCH_ENGINES
-            .get(state.settings.search_engine)
-            .map(|(_, u)| (*u).to_string());
-        std::thread::spawn(move || {
-            let m = memopt::tree_memory_mb();
-            let _ = mem_tx.send(m);
-            net::notify_ui();
-            let hist = store::history();
-            let _ = hist_tx.send(hist);
-            net::notify_ui();
-            if let Some(su) = search_pre_url {
-                net::preconnect(&su);
-            }
-            let list = import::detect_browsers();
-            let _ = browser_tx.send(list);
-            net::notify_ui();
-            for clean in missing_hosts {
-                if let Some(bytes) = favicon::fetch_favicon_bytes(&clean) {
-                    let _ = startup_fav_tx.send(FavMsg { host: clean, bytes });
-                    net::notify_ui();
-                }
-            }
-            let _ = warmup_done_tx.send(());
-            net::notify_ui();
-        });
+        if !pro_boot {
+            state.spawn_deferred_warmup();
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

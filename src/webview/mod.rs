@@ -1,7 +1,7 @@
 //! Full WebView2 (Pro) engine — initialized lazily on demand via MoE routing.
 //! Modules:
-//! - `mod.rs`: WebView2 environment, tab lifecycle, dynamic adblock, sleeping/discarded tabs, CDP memory purge
-//! - `ext_sync.rs`: Safe extension staging and WebView2 profile synchronization
+//! - `mod.rs`: WebView2 environment, A/B flag presets, phase profiling, targeted adblock, sleeping/discarded tabs, CDP memory purge
+//! - `ext_sync.rs`: Lazy extension staging and WebView2 profile synchronization
 //! - `ext_ui.rs`: Extension popup/options window lifecycle + dynamic auto-resizing
 
 mod ext_sync;
@@ -9,7 +9,7 @@ mod ext_ui;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc::{Receiver, Sender, channel}};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc::{Receiver, Sender, channel}};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -56,6 +56,172 @@ pub fn init_com() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wv2Preset {
+    Base,
+    FastV8,
+    LowRam,
+    InprocGpu,
+    HybridFast,
+}
+
+impl Wv2Preset {
+    fn from_env() -> Self {
+        match std::env::var("LUMEN_WV2_PRESET") {
+            Ok(v) => Self::parse(&v),
+            Err(_) => Self::HybridFast,
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "base" => Self::Base,
+            "fast_v8" => Self::FastV8,
+            "low_ram" => Self::LowRam,
+            "inproc_gpu" => Self::InprocGpu,
+            "hybrid_fast" | "0" | "" => Self::HybridFast,
+            _ => Self::HybridFast,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::FastV8 => "fast_v8",
+            Self::LowRam => "low_ram",
+            Self::InprocGpu => "inproc_gpu",
+            Self::HybridFast => "hybrid_fast",
+        }
+    }
+}
+
+fn sanitize_extra_args(raw: &str) -> String {
+    let mut kept = Vec::new();
+    let mut total_len = 0usize;
+    for tok in raw.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        // Never allow extra A/B args to weaken Site Isolation, sandboxing, or web security.
+        if low.contains("disable-site-isolation")
+            || low.contains("no-sandbox")
+            || low.contains("disable-web-security")
+            || low.contains("disable-gpu-sandbox")
+            || low.contains("siteisolation")
+            || tok.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            continue;
+        }
+        let add = tok.len() + if kept.is_empty() { 0 } else { 1 };
+        if total_len + add > 512 {
+            break;
+        }
+        total_len += add;
+        kept.push(tok);
+    }
+    kept.join(" ")
+}
+
+fn build_browser_args_for_preset(preset: Wv2Preset, renderer_limit: u32, extra_raw: &str) -> String {
+    const COMMON_DISABLE_FEATURES: &str = "BackForwardCache,SpareRendererForSitePerProcess,PreloadMediaEngagementData,OptimizationHints,TranslateUI,MediaRouter,AutofillServerCommunication";
+    const COMMON_TAIL: &str = "\
+        --disable-background-networking \
+        --disable-component-update \
+        --disable-default-apps \
+        --disable-domain-reliability \
+        --disable-breakpad \
+        --disable-crash-reporter \
+        --disable-logging \
+        --log-level=3 \
+        --disable-sync \
+        --no-pings \
+        --no-first-run";
+
+    let mut args = match preset {
+        Wv2Preset::Base => format!(
+            "--site-per-process \
+             --renderer-process-limit={renderer_limit} \
+             --js-flags=\"--optimize-for-size --memory-reducer\" \
+             --max-decoded-image-size-mb=24 \
+             --force-gpu-mem-discardable-limit-mb=32 \
+             --disable-gpu-shader-disk-cache \
+             --disable-gpu-memory-buffer-video-frames \
+             --num-raster-threads=2 \
+             --blink-settings=primaryFontCacheSize=131072,inactiveFontCacheSize=65536 \
+             --disk-cache-size=8388608 \
+             --media-cache-size=8388608 \
+             --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer \
+             --disable-features={COMMON_DISABLE_FEATURES} \
+             {COMMON_TAIL}"
+        ),
+        Wv2Preset::FastV8 => format!(
+            "--site-per-process \
+             --renderer-process-limit={renderer_limit} \
+             --js-flags=\"--memory-reducer\" \
+             --max-decoded-image-size-mb=32 \
+             --force-gpu-mem-discardable-limit-mb=48 \
+             --num-raster-threads=3 \
+             --disk-cache-size=33554432 \
+             --media-cache-size=16777216 \
+             --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer,PartitionAllocEventuallyZeroFreedMemory \
+             --disable-features={COMMON_DISABLE_FEATURES} \
+             {COMMON_TAIL}"
+        ),
+        Wv2Preset::LowRam => format!(
+            "--site-per-process \
+             --enable-low-end-device-mode \
+             --renderer-process-limit=2 \
+             --js-flags=\"--optimize-for-size --memory-reducer --max-old-space-size=384\" \
+             --max-decoded-image-size-mb=12 \
+             --force-gpu-mem-discardable-limit-mb=24 \
+             --disable-gpu-shader-disk-cache \
+             --disable-gpu-memory-buffer-video-frames \
+             --num-raster-threads=2 \
+             --blink-settings=primaryFontCacheSize=65536,inactiveFontCacheSize=32768 \
+             --disk-cache-size=8388608 \
+             --media-cache-size=4194304 \
+             --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer,PartitionAllocEventuallyZeroFreedMemory \
+             --disable-features={COMMON_DISABLE_FEATURES} \
+             {COMMON_TAIL}"
+        ),
+        Wv2Preset::InprocGpu => format!(
+            "--site-per-process \
+             --in-process-gpu \
+             --renderer-process-limit={renderer_limit} \
+             --js-flags=\"--memory-reducer\" \
+             --max-decoded-image-size-mb=32 \
+             --force-gpu-mem-discardable-limit-mb=48 \
+             --num-raster-threads=3 \
+             --disk-cache-size=33554432 \
+             --media-cache-size=16777216 \
+             --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer,PartitionAllocEventuallyZeroFreedMemory \
+             --disable-features={COMMON_DISABLE_FEATURES} \
+             {COMMON_TAIL}"
+        ),
+        Wv2Preset::HybridFast => format!(
+            "--site-per-process \
+             --in-process-gpu \
+             --renderer-process-limit=2 \
+             --js-flags=\"--memory-reducer\" \
+             --max-decoded-image-size-mb=20 \
+             --force-gpu-mem-discardable-limit-mb=32 \
+             --disable-gpu-shader-disk-cache \
+             --num-raster-threads=2 \
+             --blink-settings=primaryFontCacheSize=131072,inactiveFontCacheSize=65536 \
+             --disk-cache-size=16777216 \
+             --media-cache-size=8388608 \
+             --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer,PartitionAllocEventuallyZeroFreedMemory \
+             --disable-features={COMMON_DISABLE_FEATURES} \
+             {COMMON_TAIL}"
+        ),
+    };
+
+    let extra = sanitize_extra_args(extra_raw);
+    if !extra.is_empty() {
+        args.push(' ');
+        args.push_str(&extra);
+    }
+    args
 }
 
 #[derive(Debug)]
@@ -126,35 +292,6 @@ fn rect_eq(a: RECT, b: RECT) -> bool {
     a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
-fn build_browser_args(renderer_limit: u32) -> String {
-    format!(
-        "--site-per-process \
-         --renderer-process-limit={renderer_limit} \
-         --js-flags=\"--optimize-for-size --memory-reducer\" \
-         --max-decoded-image-size-mb=24 \
-         --force-gpu-mem-discardable-limit-mb=32 \
-         --disable-gpu-shader-disk-cache \
-         --disable-gpu-memory-buffer-video-frames \
-         --num-raster-threads=2 \
-         --blink-settings=primaryFontCacheSize=131072,inactiveFontCacheSize=65536 \
-         --disk-cache-size=8388608 \
-         --media-cache-size=8388608 \
-         --enable-features=StrictOriginIsolation,UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer \
-         --disable-features=BackForwardCache,SpareRendererForSitePerProcess,PreloadMediaEngagementData,OptimizationHints,TranslateUI,MediaRouter,AutofillServerCommunication \
-         --disable-background-networking \
-         --disable-component-update \
-         --disable-default-apps \
-         --disable-domain-reliability \
-         --disable-breakpad \
-         --disable-crash-reporter \
-         --disable-logging \
-         --log-level=3 \
-         --disable-sync \
-         --no-pings \
-         --no-first-run"
-    )
-}
-
 fn should_forward_accel(vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
     matches!(vk, 0x74 | 0x75 | 0x7B)
         || (ctrl
@@ -175,6 +312,11 @@ fn is_google_domain(url: &str) -> bool {
         || h.ends_with(".google.com")
         || h == "youtube.com"
         || h.ends_with(".youtube.com")
+}
+
+fn adblock_patterns() -> &'static [String] {
+    static PATS: OnceLock<Vec<String>> = OnceLock::new();
+    PATS.get_or_init(adblock::blocked_filter_patterns).as_slice()
 }
 
 pub(super) fn check_google_cookies_on(webview: &ICoreWebView2, tx: &Sender<WvEvent>) {
@@ -230,15 +372,15 @@ unsafe fn attach_adblock_filter(
     page_host: Arc<RwLock<String>>,
 ) -> Option<i64> {
     unsafe {
-        // Intercept only HTTP/HTTPS so data:, blob:, about:, and chrome-extension: never incur COM roundtrips.
-        let _ = webview.AddWebResourceRequestedFilter(
-            w!("http://*/*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
-        let _ = webview.AddWebResourceRequestedFilter(
-            w!("https://*/*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
+        // Targeted host/path globs only: normal page assets stay 100% in Chromium C++
+        // with zero cross-process COM IPC roundtrips.
+        for pat in adblock_patterns() {
+            let hp = HSTRING::from(pat.as_str());
+            let _ = webview.AddWebResourceRequestedFilter(
+                PCWSTR(hp.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+        }
         let env_clone = env.clone();
         let mut tok = 0i64;
         let ok = webview.add_WebResourceRequested(
@@ -285,14 +427,13 @@ unsafe fn attach_adblock_filter(
 unsafe fn detach_adblock_filter(webview: &ICoreWebView2, token: i64) {
     unsafe {
         let _ = webview.remove_WebResourceRequested(token);
-        let _ = webview.RemoveWebResourceRequestedFilter(
-            w!("http://*/*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
-        let _ = webview.RemoveWebResourceRequestedFilter(
-            w!("https://*/*"),
-            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        );
+        for pat in adblock_patterns() {
+            let hp = HSTRING::from(pat.as_str());
+            let _ = webview.RemoveWebResourceRequestedFilter(
+                PCWSTR(hp.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            );
+        }
     }
 }
 
@@ -316,11 +457,19 @@ pub struct WebViewManager {
     pub(super) staged_rx: Receiver<Vec<(String, String)>>,
     pub(super) env: Option<ICoreWebView2Environment>,
     env_creating: bool,
-    pending: Vec<(u64, String)>,
+    pending: Vec<(u64, String, bool)>,
     pub(super) tabs: HashMap<u64, WvTab>,
     bounds: RECT,
     active_tab: Option<u64>,
     pub(super) extensions_booted: bool,
+    extensions_enabled_in_env: bool,
+    preset: Wv2Preset,
+    boot_origin: Instant,
+    pub env_req_ms: u64,
+    pub env_ready_ms: u64,
+    pub ctrl_ready_ms: u64,
+    pub nav_start_ms: u64,
+    pub nav_done_ms: u64,
     pub loaded_extensions: Vec<(String, String)>,
     pub ext_dir_ids: HashMap<String, String>,
     pub(super) ext_ui_hwnd: SYS_HWND,
@@ -353,6 +502,12 @@ impl WebViewManager {
         realtime_compress: bool,
     ) -> Self {
         let (staged_tx, staged_rx) = channel();
+        let preset = Wv2Preset::from_env();
+        let (suspend_s, discard_s) = if preset == Wv2Preset::HybridFast {
+            (5, 30)
+        } else {
+            (10, 60)
+        };
         Self {
             parent: HWND(parent_raw),
             tx,
@@ -370,6 +525,14 @@ impl WebViewManager {
             },
             active_tab: None,
             extensions_booted: false,
+            extensions_enabled_in_env: false,
+            preset,
+            boot_origin: Instant::now(),
+            env_req_ms: 0,
+            env_ready_ms: 0,
+            ctrl_ready_ms: 0,
+            nav_start_ms: 0,
+            nav_done_ms: 0,
             loaded_extensions: Vec::new(),
             ext_dir_ids: HashMap::new(),
             ext_ui_hwnd: std::ptr::null_mut(),
@@ -387,11 +550,26 @@ impl WebViewManager {
             adblock_enabled: Arc::new(AtomicBool::new(adblock_on)),
             adblock_hits: Arc::new(AtomicU64::new(0)),
             realtime_compress,
-            suspend_after: Duration::from_secs(10),
-            discard_after: Duration::from_secs(60),
+            suspend_after: Duration::from_secs(suspend_s),
+            discard_after: Duration::from_secs(discard_s),
             suspended_count: 0,
             discarded_count: 0,
             last_ext_marker: String::new(),
+        }
+    }
+
+    pub fn extensions_enabled_in_env(&self) -> bool {
+        self.extensions_enabled_in_env
+    }
+
+    #[allow(dead_code)]
+    pub fn active_preset(&self) -> &'static str {
+        self.preset.as_str()
+    }
+
+    pub fn mark_nav_done(&mut self) {
+        if self.nav_done_ms == 0 {
+            self.nav_done_ms = self.boot_origin.elapsed().as_millis() as u64;
         }
     }
 
@@ -419,8 +597,7 @@ impl WebViewManager {
         self.tabs.len()
     }
 
-    /// Dynamically toggles ad/tracker filtering across all live Pro tabs (attaches or removes
-    /// `http://*/*` + `https://*/*` `WebResourceRequested` filters immediately).
+    /// Dynamically toggles targeted ad/tracker filtering across all live Pro tabs.
     pub fn set_adblock(&self, on: bool) {
         self.adblock_enabled.store(on, Ordering::Relaxed);
         let env = self.env.as_ref();
@@ -531,6 +708,7 @@ impl WebViewManager {
         self.env_creating = false;
         self.active_tab = None;
         self.extensions_booted = false;
+        self.extensions_enabled_in_env = false;
         self.loaded_extensions.clear();
         self.ext_dir_ids.clear();
     }
@@ -544,12 +722,15 @@ impl WebViewManager {
     }
 
     /// Creates the WebView2 environment with strict Site Isolation (`--site-per-process` +
-    /// `StrictOriginIsolation`) balanced by low-RAM GPU, font, V8, and cache limits.
+    /// `StrictOriginIsolation`), lazy extension loading, and preset-driven Chromium tuning.
     pub(super) fn ensure_env(&mut self) {
         if self.env.is_some() || self.env_creating {
             return;
         }
         self.env_creating = true;
+        if self.env_req_ms == 0 {
+            self.env_req_ms = self.boot_origin.elapsed().as_millis() as u64;
+        }
 
         let profile_dir = crate::json::app_dir().join("wv2_profile");
         let _ = std::fs::create_dir_all(&profile_dir);
@@ -557,14 +738,18 @@ impl WebViewManager {
 
         let mem = memopt::system_memory_info();
         let renderer_limit = memopt::recommended_renderer_limit(mem.total_phys_mb);
-        let args = build_browser_args(renderer_limit);
+        let extra = std::env::var("LUMEN_WV2_EXTRA_ARGS").unwrap_or_default();
+        let args = build_browser_args_for_preset(self.preset, renderer_limit, &extra);
+
+        let ext_enabled = Self::has_desired_extensions();
+        self.extensions_enabled_in_env = ext_enabled;
 
         let opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
             opts.set_additional_browser_arguments(args);
             // Keep third-party verification iframes (such as Turnstile/OAuth) working cleanly
             opts.set_enable_tracking_prevention(false);
-            opts.set_are_browser_extensions_enabled(true);
+            opts.set_are_browser_extensions_enabled(ext_enabled);
         }
         let env_opts: ICoreWebView2EnvironmentOptions = opts.into();
 
@@ -617,14 +802,31 @@ impl WebViewManager {
             self.sync_visibility(Some(tab_id));
             return;
         }
-        if let Some(p) = self.pending.iter_mut().find(|(id, _)| *id == tab_id) {
+        if let Some(p) = self.pending.iter_mut().find(|(id, _, _)| *id == tab_id) {
             p.1 = url.to_string();
+            p.2 = true;
             return;
         }
         if let Some(env) = self.env.clone() {
             self.spawn_controller(&env, tab_id, url.to_string());
         } else {
-            self.pending.push((tab_id, url.to_string()));
+            self.pending.push((tab_id, url.to_string(), true));
+            self.ensure_env();
+        }
+    }
+
+    /// Spawns a Pro tab controller hidden in the background without changing `active_tab`.
+    #[allow(dead_code)]
+    pub fn open_background_tab(&mut self, tab_id: u64, url: &str) {
+        if self.tabs.contains_key(&tab_id)
+            || self.pending.iter().any(|(id, _, _)| *id == tab_id)
+        {
+            return;
+        }
+        if let Some(env) = self.env.clone() {
+            self.spawn_controller(&env, tab_id, url.to_string());
+        } else {
+            self.pending.push((tab_id, url.to_string(), false));
             self.ensure_env();
         }
     }
@@ -657,10 +859,13 @@ impl WebViewManager {
         self.env_creating = false;
         match res {
             Ok(env) => {
+                if self.env_ready_ms == 0 {
+                    self.env_ready_ms = self.boot_origin.elapsed().as_millis() as u64;
+                }
                 self.env = Some(env.clone());
                 let queued = std::mem::take(&mut self.pending);
                 let has_queued = !queued.is_empty();
-                for (tid, url) in queued {
+                for (tid, url, _activate) in queued {
                     self.spawn_controller(&env, tid, url);
                 }
                 if !has_queued {
@@ -685,6 +890,9 @@ impl WebViewManager {
         url: String,
         res: Result<ICoreWebView2Controller, String>,
     ) -> Option<String> {
+        if self.ctrl_ready_ms == 0 {
+            self.ctrl_ready_ms = self.boot_origin.elapsed().as_millis() as u64;
+        }
         let ctrl = match res {
             Ok(c) => c,
             Err(e) => return Some(e),
@@ -698,10 +906,10 @@ impl WebViewManager {
             adblock::host_from_url(&url).unwrap_or_default(),
         ));
         let mut adblock_token: Option<i64> = None;
+        let vis = self.active_tab == Some(tab_id);
 
         unsafe {
             let _ = ctrl.SetBounds(self.bounds);
-            let vis = self.active_tab == Some(tab_id);
             let _ = ctrl.SetIsVisible(vis);
 
             if let Ok(settings) = webview.Settings() {
@@ -716,50 +924,10 @@ impl WebViewManager {
                 }
             }
 
-            // 1) SourceChanged
-            let tx1 = self.tx.clone();
-            let host_src = page_host.clone();
-            let mut tok = 0i64;
-            let _ = webview.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(move |wv, _| {
-                    if let Some(wv) = wv {
-                        let mut p = PWSTR::null();
-                        if wv.Source(&mut p).is_ok() {
-                            let s = take_pwstr(p);
-                            if let Some(h) = adblock::host_from_url(&s) {
-                                if let Ok(mut g) = host_src.write() {
-                                    *g = h;
-                                }
-                            }
-                            let _ = tx1.send(WvEvent::UrlChanged { tab_id, url: s });
-                            crate::net::notify_ui();
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            );
-
-            // 2) DocumentTitleChanged
-            let tx2 = self.tx.clone();
-            let _ = webview.add_DocumentTitleChanged(
-                &DocumentTitleChangedEventHandler::create(Box::new(move |wv, _| {
-                    if let Some(wv) = wv {
-                        let mut p = PWSTR::null();
-                        if wv.DocumentTitle(&mut p).is_ok() {
-                            let s = take_pwstr(p);
-                            let _ = tx2.send(WvEvent::TitleChanged { tab_id, title: s });
-                            crate::net::notify_ui();
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut tok,
-            );
-
-            // 3) NavigationStarting / FrameNavigationStarting / Completed (SSRF & scheme guard)
+            // Security guards MUST register before Navigate starts.
             let tx3 = self.tx.clone();
             let host_nav = page_host.clone();
+            let mut tok = 0i64;
             let _ = webview.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(args) = args {
@@ -828,6 +996,68 @@ impl WebViewManager {
                 })),
                 &mut tok,
             );
+
+            // Navigate FIRST so DNS + TCP + TLS + GET overlaps remaining handler & filter setup.
+            let nav_u = HSTRING::from(url.as_str());
+            let _ = webview.Navigate(PCWSTR(nav_u.as_ptr()));
+            if self.nav_start_ms == 0 {
+                self.nav_start_ms = self.boot_origin.elapsed().as_millis() as u64;
+            }
+
+            // Targeted network ad & tracker blocker (dynamic attach/detach; zero IPC for normal assets).
+            if self.adblock_enabled.load(Ordering::Relaxed) {
+                if let Some(env_ref) = self.env.as_ref() {
+                    adblock_token = attach_adblock_filter(
+                        env_ref,
+                        &webview,
+                        self.adblock_enabled.clone(),
+                        self.adblock_hits.clone(),
+                        page_host.clone(),
+                    );
+                }
+            }
+
+            // SourceChanged
+            let tx1 = self.tx.clone();
+            let host_src = page_host.clone();
+            let _ = webview.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        let mut p = PWSTR::null();
+                        if wv.Source(&mut p).is_ok() {
+                            let s = take_pwstr(p);
+                            if let Some(h) = adblock::host_from_url(&s) {
+                                if let Ok(mut g) = host_src.write() {
+                                    *g = h;
+                                }
+                            }
+                            let _ = tx1.send(WvEvent::UrlChanged { tab_id, url: s });
+                            crate::net::notify_ui();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            // DocumentTitleChanged
+            let tx2 = self.tx.clone();
+            let _ = webview.add_DocumentTitleChanged(
+                &DocumentTitleChangedEventHandler::create(Box::new(move |wv, _| {
+                    if let Some(wv) = wv {
+                        let mut p = PWSTR::null();
+                        if wv.DocumentTitle(&mut p).is_ok() {
+                            let s = take_pwstr(p);
+                            let _ = tx2.send(WvEvent::TitleChanged { tab_id, title: s });
+                            crate::net::notify_ui();
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut tok,
+            );
+
+            // NavigationCompleted
             let tx4 = self.tx.clone();
             let hint_nav = self.google_email_hint.clone();
             let _ = webview.add_NavigationCompleted(
@@ -953,7 +1183,7 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // 4) NewWindowRequested (SSRF & protocol filtered)
+            // NewWindowRequested (SSRF & protocol filtered)
             let tx5 = self.tx.clone();
             let _ = webview.add_NewWindowRequested(
                 &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
@@ -974,7 +1204,7 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // 5) Audio playback tracking
+            // Audio playback tracking
             if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
                 let tx6 = self.tx.clone();
                 let _ = wv8.add_IsDocumentPlayingAudioChanged(
@@ -996,7 +1226,7 @@ impl WebViewManager {
                 );
             }
 
-            // 6) Accelerator key forwarding
+            // Accelerator key forwarding
             let tx_acc = self.tx.clone();
             let _ = ctrl.add_AcceleratorKeyPressed(
                 &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
@@ -1028,28 +1258,14 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // 7) Network ad & tracker blocker (dynamic attach/detach; HTTP/HTTPS only)
-            if self.adblock_enabled.load(Ordering::Relaxed) {
-                if let Some(env_ref) = self.env.as_ref() {
-                    adblock_token = attach_adblock_filter(
-                        env_ref,
-                        &webview,
-                        self.adblock_enabled.clone(),
-                        self.adblock_hits.clone(),
-                        page_host.clone(),
-                    );
-                }
-            }
-
-            let vis_init = self.active_tab == Some(tab_id);
-            if self.realtime_compress && !vis_init {
+            if self.realtime_compress && !vis {
                 if let Ok(wv19) = webview.cast::<ICoreWebView2_19>() {
                     let _ = wv19
                         .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                 }
             }
 
-            // 7b) Renderer / Browser ProcessFailed (OOM fault tolerance)
+            // Renderer / Browser ProcessFailed (OOM fault tolerance)
             let tx_pf = self.tx.clone();
             let _ = webview.add_ProcessFailed(
                 &ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -1079,17 +1295,13 @@ impl WebViewManager {
                 &mut tok,
             );
 
-            // 8) Synchronize extensions (skipped completely when no extensions are installed)
+            // Extensions sync runs after Navigate started (and is skipped completely when disabled).
             if !self.extensions_booted {
                 self.extensions_booted = true;
-                self.boot_profile_extensions(&webview, Some(url.clone()));
-            } else {
-                let u = HSTRING::from(url.as_str());
-                let _ = webview.Navigate(PCWSTR(u.as_ptr()));
+                self.boot_profile_extensions(&webview, None);
             }
         }
 
-        let vis = self.active_tab == Some(tab_id);
         if is_google_domain(&url) {
             check_google_cookies_on(&webview, &self.tx);
         }
@@ -1117,7 +1329,6 @@ impl WebViewManager {
             return;
         }
         self.bounds = bounds;
-        // Skip IPC to hidden/suspended tabs; sync_visibility updates bounds when activated.
         for t in self.tabs.values() {
             if t.visible && !t.suspended {
                 unsafe {
@@ -1384,7 +1595,6 @@ impl WebViewManager {
             }
         }
         if !to_discard.is_empty() {
-            // Reclaim browser cache from a surviving tab if available, then trim memory tree.
             let _ = self.clear_browsing_cache();
             let _ = memopt::adaptive_compress_tree(self.has_any_keep_awake());
         }
@@ -1408,7 +1618,7 @@ impl WebViewManager {
     }
 
     pub fn close_tab(&mut self, tab_id: u64) {
-        self.pending.retain(|(id, _)| *id != tab_id);
+        self.pending.retain(|(id, _, _)| *id != tab_id);
         if let Some(t) = self.tabs.remove(&tab_id) {
             unsafe {
                 let _ = t.controller.Close();
@@ -1499,17 +1709,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_args_preserve_site_isolation_and_low_ram_flags() {
-        let args = build_browser_args(3);
-        assert!(args.contains("--site-per-process"));
-        assert!(args.contains("StrictOriginIsolation"));
-        assert!(args.contains("--renderer-process-limit=3"));
-        assert!(args.contains("--force-gpu-mem-discardable-limit-mb=32"));
-        assert!(args.contains("--disable-gpu-shader-disk-cache"));
-        assert!(args.contains("--disable-gpu-memory-buffer-video-frames"));
-        assert!(args.contains("--num-raster-threads=2"));
-        assert!(args.contains("primaryFontCacheSize=131072,inactiveFontCacheSize=65536"));
-        assert!(args.contains("--optimize-for-size --memory-reducer"));
+    fn all_presets_preserve_site_isolation_and_sanitize_extra_args() {
+        for p in [
+            Wv2Preset::Base,
+            Wv2Preset::FastV8,
+            Wv2Preset::LowRam,
+            Wv2Preset::InprocGpu,
+            Wv2Preset::HybridFast,
+        ] {
+            let args = build_browser_args_for_preset(
+                p,
+                3,
+                "--no-sandbox --disable-site-isolation-trials --disable-web-security --enable-zero-copy",
+            );
+            assert!(args.contains("--site-per-process"), "{p:?} missing site-per-process");
+            assert!(args.contains("StrictOriginIsolation"), "{p:?} missing StrictOriginIsolation");
+            assert!(!args.contains("--no-sandbox"));
+            assert!(!args.contains("--disable-site-isolation-trials"));
+            assert!(!args.contains("--disable-web-security"));
+            assert!(args.contains("--enable-zero-copy"));
+        }
+        assert!(build_browser_args_for_preset(Wv2Preset::InprocGpu, 3, "").contains("--in-process-gpu"));
+        assert!(build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "").contains("--in-process-gpu"));
+        assert!(build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "").contains("--disable-gpu-shader-disk-cache"));
+        assert!(build_browser_args_for_preset(Wv2Preset::LowRam, 3, "").contains("--enable-low-end-device-mode"));
+        assert!(!build_browser_args_for_preset(Wv2Preset::FastV8, 3, "").contains("--optimize-for-size"));
+        assert!(!build_browser_args_for_preset(Wv2Preset::HybridFast, 3, "").contains("--optimize-for-size"));
     }
 
     #[test]

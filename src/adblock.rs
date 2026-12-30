@@ -439,6 +439,38 @@ pub fn should_block_resource(uri: &str) -> bool {
         || contains_ascii_ci(path, b"/gtag/js")
 }
 
+const BLOCKED_PATH_GLOBS: &[&str] = &[
+    "*://*/pagead/*",
+    "*://*/ptracking*",
+    "*://*/api/stats/ads*",
+    "*://*/api/stats/qoe*",
+    "*://*/api/stats/atr*",
+    "*://*/youtubei/v1/log_event*",
+    "*://*/event-sender/*",
+    "*://*/en_US/fbevents.js*",
+    "*://*/en_us/fbevents.js*",
+    "*://*/gtm.js*",
+    "*://*/gtag/js*",
+];
+
+/// Returns targeted WebView2 `AddWebResourceRequestedFilter` URI glob patterns built
+/// strictly from `BLOCKED_HOSTS` and `BLOCKED_PATH_GLOBS`. Normal page assets bypass
+/// the host callback completely in Chromium C++ with zero cross-process COM IPC.
+pub fn blocked_filter_patterns() -> Vec<String> {
+    let mut out = Vec::with_capacity(BLOCKED_HOSTS.len() * 2 + BLOCKED_PATH_GLOBS.len());
+    for host in BLOCKED_HOSTS {
+        out.push(format!("*://{host}/*"));
+        // Two-label root domains also match arbitrary subdomains without broad host wildcards.
+        if host.bytes().filter(|&b| b == b'.').count() == 1 {
+            out.push(format!("*://*.{host}/*"));
+        }
+    }
+    for pat in BLOCKED_PATH_GLOBS {
+        out.push((*pat).to_string());
+    }
+    out
+}
+
 /// Respects the per-site shield bypass list before evaluating `should_block_resource`.
 pub fn should_block_resource_for_page(uri: &str, page_host: &str) -> bool {
     if !page_host.is_empty() && is_shield_disabled(page_host) {
@@ -524,5 +556,28 @@ mod tests {
         ));
         set_site_shield_off("bypasstest.example", false);
         assert!(!is_shield_disabled("bypasstest.example"));
+    }
+
+    #[test]
+    fn targeted_filter_patterns_exclude_auth_and_captcha() {
+        let pats = blocked_filter_patterns();
+        assert!(pats.iter().any(|p| p == "*://*.doubleclick.net/*"));
+        assert!(pats.iter().any(|p| p == "*://doubleclick.net/*"));
+        assert!(pats.iter().any(|p| p == "*://ads.youtube.com/*"));
+        assert!(pats.iter().any(|p| p == "*://*/pagead/*"));
+        assert!(pats.iter().any(|p| p == "*://*/gtag/js*"));
+        for safe in [
+            "cloudflare.com",
+            "cloudflareinsights.com",
+            "hcaptcha.com",
+            "recaptcha.net",
+            "accounts.google.com",
+        ] {
+            assert!(
+                !pats.iter().any(|p| p.contains(safe)),
+                "safe host leaked into filter globs: {safe}"
+            );
+        }
+        assert!(!pats.iter().any(|p| p == "*" || p == "http://*/*" || p == "https://*/*"));
     }
 }

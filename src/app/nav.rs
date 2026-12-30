@@ -367,6 +367,13 @@ pub fn apply_import_report(s: &mut State, rep: import::ImportReport) {
         rep.browser_name, rep.bookmarks_added, rep.history_added, rep.extensions_added
     );
     s.tabs[s.active].status = s.import_summary.clone();
+    if rep.extensions_added > 0 && s.wv.is_booted() && !s.wv.extensions_enabled_in_env() {
+        push_toast(
+            s,
+            "Extension installed — restart Lumen to activate in Pro engine",
+            false,
+        );
+    }
 }
 
 pub fn handle_action(s: &mut State, action: &str) -> bool {
@@ -886,8 +893,18 @@ pub fn handle_action(s: &mut State, action: &str) -> bool {
             Ok(dir) => match s.wv.install_extension_now(&dir) {
                 Ok(()) => {
                     s.refresh_ext_cache();
-                    s.tabs[s.active].status =
-                        "Installed LumenBooster MV3 extension (active in Pro engine)".into();
+                    if s.wv.is_booted() && !s.wv.extensions_enabled_in_env() {
+                        s.tabs[s.active].status =
+                            "Extension installed — restart Lumen to activate in Pro engine".into();
+                        push_toast(
+                            s,
+                            "Extension installed — restart Lumen to activate in Pro engine",
+                            false,
+                        );
+                    } else {
+                        s.tabs[s.active].status =
+                            "Installed LumenBooster MV3 extension (active in Pro engine)".into();
+                    }
                 }
                 Err(e) => s.tabs[s.active].status = format!("error: extension: {e}"),
             },
@@ -1138,7 +1155,9 @@ pub fn navigate_full(
             s.url_selected_all = false;
             s.caret_pos = url.len();
             s.record_history(&url);
-            request_favicon(s, &h_fav);
+            if s.deferred_warmup.is_none() {
+                request_favicon(s, &h_fav);
+            }
 
             if use_pro {
                 let bounds = s.wv_bounds();
@@ -1723,6 +1742,26 @@ pub fn new_tab_with_url(s: &mut State, url: &str, switch: bool) {
 
 pub fn new_tab(s: &mut State) {
     new_tab_with_url(s, "about:blank", true);
+}
+
+pub fn open_background_pro_tab(s: &mut State, url: &str) {
+    if s.tabs.len() >= MAX_TABS {
+        return;
+    }
+    let Ok(security::Target::Web(clean)) = security::classify(url) else {
+        return;
+    };
+    let id = s.next_tab_id;
+    s.next_tab_id += 1;
+    let idx = s.tabs.len();
+    let mut tab = Tab::new(id, clean.clone());
+    tab.engine = EngineMode::Pro;
+    tab.loading = true;
+    tab.load_started = Instant::now();
+    tab.status = "Pro background loading…".into();
+    s.tabs.push(tab);
+    s.sync_tab_security(idx);
+    s.wv.open_background_tab(id, &clean);
 }
 
 pub fn close_tab(s: &mut State, idx: usize) {

@@ -50,6 +50,10 @@ impl WebViewManager {
         }
     }
 
+    pub(super) fn has_desired_extensions() -> bool {
+        !Self::desired_extension_dirs().is_empty()
+    }
+
     fn desired_extension_dirs() -> Vec<String> {
         let mut dirs = store::wv2_extension_dirs();
         if let Ok(env_dir) = std::env::var("LUMEN_WV2_EXT_DIR") {
@@ -385,11 +389,17 @@ impl WebViewManager {
         if let Some(ref u) = initial_nav {
             Self::navigate_now(webview, u);
         }
-        // Skip thread spawn + GetBrowserExtensions IPC completely when no extensions are enabled.
+        // Skip thread spawn + GetBrowserExtensions IPC completely when extensions are off or empty.
+        if !self.extensions_enabled_in_env {
+            return;
+        }
         self.spawn_stage_and_sync(false);
     }
 
     pub fn sync_profile_extensions(&mut self) {
+        if self.env.is_some() && !self.extensions_enabled_in_env {
+            return;
+        }
         let had_loaded = !self.loaded_extensions.is_empty() || !self.ext_dir_ids.is_empty();
         self.loaded_extensions.clear();
         self.ext_dir_ids.clear();
@@ -401,6 +411,9 @@ impl WebViewManager {
             return Err("No manifest.json found in directory".into());
         }
         store::add_wv2_extension_dir(dir);
+        if self.env.is_some() && !self.extensions_enabled_in_env {
+            return Ok(());
+        }
         if let Some(any_tab) = self.tabs.values().next() {
             self.load_extension_on_webview(&any_tab.webview, dir);
         }

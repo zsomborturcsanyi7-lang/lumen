@@ -159,6 +159,16 @@ pub struct ExtMenuEntry {
     pub has_options: bool,
 }
 
+pub struct DeferredWarmup {
+    pub missing_hosts: Vec<String>,
+    pub search_pre_url: Option<String>,
+    pub mem_tx: Sender<(f64, f64, usize)>,
+    pub hist_tx: Sender<Vec<String>>,
+    pub browser_tx: Sender<Vec<crate::import::BrowserSource>>,
+    pub fav_tx: Sender<FavMsg>,
+    pub warmup_done_tx: Sender<()>,
+}
+
 pub struct State {
     pub hwnd: HWND,
     pub dpi: i32,
@@ -202,6 +212,8 @@ pub struct State {
     pub warmup_done_rx: Receiver<()>,
     pub history_cache: Vec<String>,
     pub history_loaded: bool,
+    pub deferred_warmup: Option<DeferredWarmup>,
+    pub pending_extra_tabs: Vec<String>,
     pub favicons: HashMap<String, DecodedImage>,
     pub fav_pending: HashSet<String>,
     pub size: (i32, i32),
@@ -360,6 +372,58 @@ impl State {
         {
             t.security_warning = None;
         }
+    }
+
+    pub fn spawn_deferred_warmup(&mut self) {
+        let Some(mut w) = self.deferred_warmup.take() else {
+            return;
+        };
+        let no_fav = std::env::var("LUMEN_NO_FAVICON").is_ok();
+        let cached_hosts: Vec<String> = self
+            .bookmarks
+            .iter()
+            .take(6)
+            .filter_map(|b| {
+                let clean = host_of(&b.url).trim().to_ascii_lowercase();
+                if clean.is_empty() || !clean.contains('.') || self.favicons.contains_key(&clean) {
+                    None
+                } else {
+                    Some(clean)
+                }
+            })
+            .collect();
+        std::thread::spawn(move || {
+            let m = crate::memopt::tree_memory_mb();
+            let _ = w.mem_tx.send(m);
+            net::notify_ui();
+            let hist = store::history();
+            let _ = w.hist_tx.send(hist);
+            net::notify_ui();
+            if let Some(su) = w.search_pre_url {
+                net::preconnect(&su);
+            }
+            let list = crate::import::detect_browsers();
+            let _ = w.browser_tx.send(list);
+            net::notify_ui();
+            for clean in cached_hosts {
+                if let Some(bytes) = crate::favicon::load_cached_favicon(&clean) {
+                    let _ = w.fav_tx.send(FavMsg { host: clean, bytes });
+                    net::notify_ui();
+                    continue;
+                }
+                if !no_fav && !w.missing_hosts.contains(&clean) {
+                    w.missing_hosts.push(clean);
+                }
+            }
+            for clean in w.missing_hosts {
+                if let Some(bytes) = crate::favicon::fetch_favicon_bytes(&clean) {
+                    let _ = w.fav_tx.send(FavMsg { host: clean, bytes });
+                    net::notify_ui();
+                }
+            }
+            let _ = w.warmup_done_tx.send(());
+            net::notify_ui();
+        });
     }
 
     pub fn save_session_if_enabled(&self) {
@@ -572,7 +636,7 @@ impl State {
             &t.url
         };
         let json = format!(
-            "{{\"tabs\":{},\"active\":{},\"url\":{},\"status\":{},\"title\":{},\"navs\":{},\"blocked\":{},\"paints\":{},\"ticks\":{},\"blocks\":{},\"lines\":{},\"zoom\":{},\"find_active\":{},\"find_matches\":{},\"menu\":{},\"click\":[{},{}],\"width\":{},\"bookmarks\":{},\"extensions\":{},\"caret_on\":{},\"caret_pos\":{},\"blinks\":{},\"vertical\":{},\"results\":{},\"video_ms\":{},\"cache_hits\":{},\"images_loaded\":{},\"last_fetch_ms\":{},\"loading\":{},\"dark_mode\":{},\"closed_tabs\":{},\"forms\":{},\"downloads\":{},\"engine\":{},\"wv2_booted\":{},\"wv2_pro_tabs\":{},\"wv2_extensions\":{},\"wv2_suspended\":{},\"wv2_discarded\":{},\"adblock_hits\":{},\"search_x\":{},\"profile_open\":{},\"google_signed_in\":{},\"google_session_active\":{},\"ext_marker\":{},\"ram_ws_mb\":{:.1},\"ram_priv_mb\":{:.1},\"ram_procs\":{},\"rt_trims\":{},\"cdp_purges\":{},\"ext_ui_opened\":{},\"import_browsers\":{},\"dpi\":{},\"dpi_aware\":{},\"custom_titlebar\":true,\"ext_popup\":{},\"keep_awake\":{},\"favicons_loaded\":{},\"ctx_kind\":{},\"ctx_items\":{},\"eco_procs\":{},\"store_installed\":{},\"sec\":{:.1}}}",
+            "{{\"tabs\":{},\"active\":{},\"url\":{},\"status\":{},\"title\":{},\"navs\":{},\"blocked\":{},\"paints\":{},\"ticks\":{},\"blocks\":{},\"lines\":{},\"zoom\":{},\"find_active\":{},\"find_matches\":{},\"menu\":{},\"click\":[{},{}],\"width\":{},\"bookmarks\":{},\"extensions\":{},\"caret_on\":{},\"caret_pos\":{},\"blinks\":{},\"vertical\":{},\"results\":{},\"video_ms\":{},\"cache_hits\":{},\"images_loaded\":{},\"last_fetch_ms\":{},\"loading\":{},\"dark_mode\":{},\"closed_tabs\":{},\"forms\":{},\"downloads\":{},\"engine\":{},\"wv2_booted\":{},\"wv2_pro_tabs\":{},\"wv2_extensions\":{},\"wv2_suspended\":{},\"wv2_discarded\":{},\"wv2_preset\":{},\"wv2_env_req_ms\":{},\"wv2_env_ready_ms\":{},\"wv2_ctrl_ready_ms\":{},\"wv2_nav_start_ms\":{},\"wv2_nav_done_ms\":{},\"wv2_ext_enabled\":{},\"adblock_hits\":{},\"search_x\":{},\"profile_open\":{},\"google_signed_in\":{},\"google_session_active\":{},\"ext_marker\":{},\"ram_ws_mb\":{:.1},\"ram_priv_mb\":{:.1},\"ram_procs\":{},\"rt_trims\":{},\"cdp_purges\":{},\"ext_ui_opened\":{},\"import_browsers\":{},\"dpi\":{},\"dpi_aware\":{},\"custom_titlebar\":true,\"ext_popup\":{},\"keep_awake\":{},\"favicons_loaded\":{},\"ctx_kind\":{},\"ctx_items\":{},\"eco_procs\":{},\"store_installed\":{},\"sec\":{:.1}}}",
             self.tabs.len(),
             self.active,
             serde_string(metric_url),
@@ -613,6 +677,13 @@ impl State {
             self.wv.loaded_extensions.len(),
             self.wv.suspended_count,
             self.wv.discarded_count,
+            serde_string(self.wv.active_preset()),
+            self.wv.env_req_ms,
+            self.wv.env_ready_ms,
+            self.wv.ctrl_ready_ms,
+            self.wv.nav_start_ms,
+            self.wv.nav_done_ms,
+            self.wv.extensions_enabled_in_env(),
             self.wv.adblock_count(),
             search_left_x(self.size.0, self.dpi),
             self.profile_open,
